@@ -1,0 +1,222 @@
+{
+ "audit_log": [
+  {
+   "action": "key.create",
+   "hash": "259049cbeef85fa8ee4fcefc1715df2afc7a0cf32923fbc652819855c4ffeb43",
+   "outcome": "applied",
+   "prev_hash": "",
+   "principal": "admin",
+   "resource": "key:vk_0eedb8e0b6073a05717bcd501fb852f2",
+   "seq": 1,
+   "ts": 1794670090
+  },
+  {
+   "action": "key.create",
+   "hash": "4f6d8ec066dee35e2f1e0d4e8f92981e444be8db8f330eb53ae2e4f44578994b",
+   "outcome": "applied",
+   "prev_hash": "259049cbeef85fa8ee4fcefc1715df2afc7a0cf32923fbc652819855c4ffeb43",
+   "principal": "admin",
+   "resource": "key:vk_587f48917dede2b98e83ba5a3d0153e1",
+   "seq": 2,
+   "ts": 1794670090
+  }
+ ],
+ "credentials": [],
+ "denylist": [],
+ "keys": [
+  {
+   "allowed_pools": null,
+   "created_at": 1794670090,
+   "deleted_at": null,
+   "enabled": 1,
+   "expires_at": null,
+   "generation_hash": "binding:vk_0eedb8e0b6073a05717bcd501fb852f2:7645ff7625e2a1c1232387d29ba1c3a6",
+   "id": "vk_0eedb8e0b6073a05717bcd501fb852f2",
+   "key_group": "fixture",
+   "labels": "{}",
+   "name": "fixture-grouped",
+   "revision": 1,
+   "updated_at": 1794670090
+  },
+  {
+   "allowed_pools": null,
+   "created_at": 1794670090,
+   "deleted_at": null,
+   "enabled": 1,
+   "expires_at": null,
+   "generation_hash": "binding:vk_587f48917dede2b98e83ba5a3d0153e1:ee6348aa95b337e69093da78dfcc2e39",
+   "id": "vk_587f48917dede2b98e83ba5a3d0153e1",
+   "key_group": null,
+   "labels": "{}",
+   "name": "fixture-ungrouped",
+   "revision": 2,
+   "updated_at": 1794670090
+  }
+ ],
+ "store_meta": [],
+ "store_revision": [
+  {
+   "id": 0,
+   "revision": 2
+  }
+ ],
+ "usage_metering": [
+  {
+   "billable_requests": 1,
+   "bucket": "1794614400",
+   "key_group_at_use": "",
+   "key_id": "vk_0eedb8e0b6073a05717bcd501fb852f2",
+   "model": "m-cache",
+   "pricing_version": "",
+   "provider": "fixture-openai",
+   "requests": 1,
+   "tokens_cache_read": 4,
+   "tokens_cache_write": 0,
+   "tokens_input": 7,
+   "tokens_output": 7
+  },
+  {
+   "billable_requests": 1,
+   "bucket": "1794614400",
+   "key_group_at_use": "",
+   "key_id": "vk_587f48917dede2b98e83ba5a3d0153e1",
+   "model": "m-cache",
+   "pricing_version": "",
+   "provider": "fixture-openai",
+   "requests": 1,
+   "tokens_cache_read": 4,
+   "tokens_cache_write": 0,
+   "tokens_input": 7,
+   "tokens_output": 7
+  },
+  {
+   "billable_requests": 1,
+   "bucket": "1794614400",
+   "key_group_at_use": "",
+   "key_id": "vk_587f48917dede2b98e83ba5a3d0153e1",
+   "model": "m-chat",
+   "pricing_version": "",
+   "provider": "fixture-openai",
+   "requests": 1,
+   "tokens_cache_read": 0,
+   "tokens_cache_write": 0,
+   "tokens_input": 11,
+   "tokens_output": 7
+  },
+  {
+   "billable_requests": 2,
+   "bucket": "1794614400",
+   "key_group_at_use": "",
+   "key_id": "vk_0eedb8e0b6073a05717bcd501fb852f2",
+   "model": "m-chat",
+   "pricing_version": "",
+   "provider": "fixture-openai",
+   "requests": 2,
+   "tokens_cache_read": 0,
+   "tokens_cache_write": 0,
+   "tokens_input": 22,
+   "tokens_output": 14
+  }
+ ],
+ "usage_windows": [
+  {
+   "billable_requests": 0,
+   "bucket_id": "group:fixture@day",
+   "model": "m-cache",
+   "requests": 0,
+   "tokens_cache_read": 4,
+   "tokens_cache_write": 0,
+   "tokens_input": 7,
+   "tokens_output": 7,
+   "window_start": 1794614400
+  },
+  {
+   "billable_requests": 0,
+   "bucket_id": "group:fixture@day",
+   "model": "m-chat",
+   "requests": 0,
+   "tokens_cache_read": 0,
+   "tokens_cache_write": 0,
+   "tokens_input": 22,
+   "tokens_output": 14,
+   "window_start": 1794614400
+  },
+  {
+   "billable_requests": 0,
+   "bucket_id": "vk_0eedb8e0b6073a05717bcd501fb852f2",
+   "model": "m-cache",
+   "requests": 0,
+   "tokens_cache_read": 4,
+   "tokens_cache_write": 0,
+   "tokens_input": 7,
+   "tokens_output": 7,
+   "window_start": 0
+  },
+  {
+   "billable_requests": 0,
+   "bucket_id": "vk_0eedb8e0b6073a05717bcd501fb852f2",
+   "model": "m-chat",
+   "requests": 0,
+   "tokens_cache_read": 0,
+   "tokens_cache_write": 0,
+   "tokens_input": 22,
+   "tokens_output": 14,
+   "window_start": 0
+  },
+  {
+   "billable_requests": 0,
+   "bucket_id": "vk_587f48917dede2b98e83ba5a3d0153e1",
+   "model": "m-cache",
+   "requests": 0,
+   "tokens_cache_read": 4,
+   "tokens_cache_write": 0,
+   "tokens_input": 7,
+   "tokens_output": 7,
+   "window_start": 0
+  },
+  {
+   "billable_requests": 0,
+   "bucket_id": "vk_587f48917dede2b98e83ba5a3d0153e1",
+   "model": "m-chat",
+   "requests": 0,
+   "tokens_cache_read": 0,
+   "tokens_cache_write": 0,
+   "tokens_input": 11,
+   "tokens_output": 7,
+   "window_start": 0
+  },
+  {
+   "billable_requests": 2,
+   "bucket_id": "vk_587f48917dede2b98e83ba5a3d0153e1",
+   "model": "",
+   "requests": 2,
+   "tokens_cache_read": 0,
+   "tokens_cache_write": 0,
+   "tokens_input": 0,
+   "tokens_output": 0,
+   "window_start": 0
+  },
+  {
+   "billable_requests": 3,
+   "bucket_id": "group:fixture@day",
+   "model": "",
+   "requests": 4,
+   "tokens_cache_read": 0,
+   "tokens_cache_write": 0,
+   "tokens_input": 0,
+   "tokens_output": 0,
+   "window_start": 1794614400
+  },
+  {
+   "billable_requests": 3,
+   "bucket_id": "vk_0eedb8e0b6073a05717bcd501fb852f2",
+   "model": "",
+   "requests": 4,
+   "tokens_cache_read": 0,
+   "tokens_cache_write": 0,
+   "tokens_input": 0,
+   "tokens_output": 0,
+   "window_start": 0
+  }
+ ]
+}

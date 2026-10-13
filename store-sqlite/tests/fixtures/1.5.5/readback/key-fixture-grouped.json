@@ -1,0 +1,10 @@
+{
+  "budget_period": "total",
+  "group": "fixture",
+  "id": "vk_0eedb8e0b6073a05717bcd501fb852f2",
+  "rate_headroom": null,
+  "requests": 4,
+  "spend_cents": 723,
+  "tokens": 54,
+  "window_start": 0
+}
