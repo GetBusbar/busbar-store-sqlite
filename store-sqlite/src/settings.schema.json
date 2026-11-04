@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": [
+    "object",
+    "null"
+  ],
+  "default": {},
+  "properties": {
+    "db_path": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "\\S",
+      "default": "busbar-governance.db",
+      "description": "SQLite file or :memory:. Omitted or null uses the default. A string containing only whitespace is refused."
+    },
+    "busy_timeout_ms": {
+      "default": 5000,
+      "description": "Busy timeout in milliseconds. The store honors an unsigned integer token up to 25000: a larger whole number (1.5.x accepted up to 2^31) is clamped to 25000 on open, and any other non-null legacy value (negative, -0, fractional, or non-numeric) is dropped on open to use 5000. Omitted or null uses 5000."
+    },
+    "input_budget_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional host input admission budget in bytes. A current bag states at least 16777216, this store's max_out (core sizes one commit up to it); a 1.5.x bag's budget below it is dropped on open.",
+      "x-busbar-integer-token": "unsigned"
+    }
+  },
+  "if": {
+    "properties": {
+      "busy_timeout_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 25000,
+        "x-busbar-integer-token": "unsigned"
+      }
+    },
+    "propertyNames": {
+      "enum": [
+        "db_path",
+        "busy_timeout_ms",
+        "input_budget_bytes"
+      ]
+    }
+  },
+  "then": {
+    "properties": {
+      "input_budget_bytes": {
+        "minimum": 16777216
+      }
+    }
+  },
+  "x-busbar-settings-profile": "integer-token-v1"
+}
