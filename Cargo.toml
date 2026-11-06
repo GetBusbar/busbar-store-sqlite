@@ -38,8 +38,8 @@ repository = "https://github.com/GetBusbar/busbar-store-sqlite"
 needless_update = "allow"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "fd90e94449b85c0265f3742d1fb9eecc2126d9e5" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "fd90e94449b85c0265f3742d1fb9eecc2126d9e5" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "47cb8c226d726e6437055c66b09ecf594e97d079" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "47cb8c226d726e6437055c66b09ecf594e97d079" }
 # busbar's root [workspace.dependencies], third-party rows, at 892773b8ed5d0cc78694bbcf5a10d89346ad61e6
 arc-swap = "1"
 async-trait = "0.1"
