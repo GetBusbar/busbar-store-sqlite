@@ -110,6 +110,33 @@ const KEYS: &[&str] = &[
     "deleted_at",
     "revision",
 ];
+const fn joined<const N: usize>(head: &[&'static str], tail: &[&'static str]) -> [&'static str; N] {
+    let mut out = [""; N];
+    let mut i = 0;
+    while i < head.len() {
+        out[i] = head[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < tail.len() {
+        out[i + j] = tail[j];
+        j += 1;
+    }
+    out
+}
+/// The development key table's columns: the released set plus the identity-provider additions.
+const KEYS_DEV: [&str; KEYS.len() + 5] = joined(
+    KEYS,
+    &[
+        "scope_grants",
+        "idp_subject",
+        "binding_mode",
+        "minted_by",
+        "idp_provider",
+    ],
+);
+/// The development metering table's columns: the released set plus the pricing instant.
+const METERING_DEV: [&str; METERING.len() + 1] = joined(METERING, &["priced_from_ms"]);
 const CREDENTIALS: &[&str] = &[
     "id",
     "key_id",
@@ -165,7 +192,7 @@ struct Columns<'a, 'b> {
     unsigned: bool,
     decimal: bool,
     names: &'b [&'b str],
-    values: Vec<Cell<'a>>,
+    row: Row<'a>,
 }
 impl<'a, 'b> Columns<'a, 'b> {
     fn new(
@@ -187,15 +214,17 @@ impl<'a, 'b> Columns<'a, 'b> {
             unsigned,
             decimal: false,
             names,
-            values: row.cells().collect(),
+            row,
         })
     }
     fn cell(&self, name: &str) -> Cell<'a> {
-        self.values[self
+        // busbar:expect(bp::state_scan, reason = "boot: the few column names of an imported historical row are matched while a source database is imported at upgrade")
+        let at = self
             .names
             .iter()
             .position(|n| *n == name)
-            .expect("validated columns")]
+            .expect("validated columns");
+        self.row.cells().nth(at).expect("validated columns")
     }
     fn bytes(&self, name: &str) -> Result<&'a [u8], Error> {
         match self.cell(name) {
@@ -205,7 +234,7 @@ impl<'a, 'b> Columns<'a, 'b> {
     }
     fn text(&self, name: &str) -> Result<String, Error> {
         std::str::from_utf8(self.bytes(name)?)
-            .map(str::to_owned)
+            .map(super::owned_text)
             .map_err(|_| Error::Type)
     }
     fn optional_text(&self, name: &str) -> Result<Option<String>, Error> {
@@ -277,7 +306,7 @@ impl<'a, 'b> Columns<'a, 'b> {
         .into_iter()
         .zip(RESERVED_UNITS)
         {
-            values.insert(unit.to_owned(), self.quantity(column)?);
+            values.insert(super::owned_text(unit), self.quantity(column)?);
         }
         Ok(values)
     }
@@ -319,7 +348,7 @@ pub fn decode<'a>(
         };
         Columns::new(false, columns, row, expected)?;
         return Ok(HistoricalRow::Opaque {
-            table: table.to_owned(),
+            table: super::owned_text(table),
             original: row,
         });
     }
@@ -403,27 +432,10 @@ pub fn decode<'a>(
             _ => return Err(Error::Unsupported),
         }
     };
-    let adjusted;
     if dev && table == key_table {
-        adjusted = KEYS
-            .iter()
-            .copied()
-            .chain([
-                "scope_grants",
-                "idp_subject",
-                "binding_mode",
-                "minted_by",
-                "idp_provider",
-            ])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = &KEYS_DEV;
     } else if dev && table == "usage_metering" {
-        adjusted = METERING
-            .iter()
-            .copied()
-            .chain(["priced_from_ms"])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = &METERING_DEV;
     }
     let c = Columns::new(false, columns, row, expected)?;
     if table == key_table {
@@ -641,6 +653,10 @@ fn exact_sqlite<'a>(
     };
     // Inspect field names only. Domain decoding below reads original bytes, so
     // large signed i128 mantissas never pass through JSON floating point values.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "boot: the historical ledger field names are inspected only while a source database is imported at upgrade"
+    )]
     let fields: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
     let object = fields.as_object().ok_or(Error::Invalid)?;
     let known: &[&str] = if metering {
@@ -687,6 +703,10 @@ fn exact_sqlite<'a>(
             .map_err(|_| Error::Invalid)?;
         Ok(HistoricalRow::Metering { bucket, row: value })
     } else {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "boot: the historical ledger model list is inspected only while a source database is imported at upgrade"
+        )]
         let models = object
             .get("models")
             .and_then(serde_json::Value::as_array)

@@ -41,6 +41,25 @@ use busbar_contract::{
 };
 use decode::{HistoricalRow, Profile};
 
+/// The one owned copy of borrowed historical bytes: a source row is lent for the import, and the
+/// imported fact must own what it keeps.
+fn owned_bytes(v: &[u8]) -> Vec<u8> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: historical bytes are copied once while a source database is imported at upgrade"
+    )]
+    let owned: Vec<u8> = v.to_vec();
+    owned
+}
+/// The text twin of `owned_bytes`.
+fn owned_text(v: &str) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: historical text is copied once while a source database is imported at upgrade"
+    )]
+    let owned: String = v.to_owned();
+    owned
+}
 fn corrupt(error: decode::Error) -> Error {
     match error {
         decode::Error::Range => Error::Bounds,
@@ -92,6 +111,10 @@ pub(crate) fn interpret<O: OwnerSeal>(
     } else {
         profile
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: the column list of an imported historical row is gathered once per row at upgrade"
+    )]
     let columns = table.columns.iter().map(String::as_str).collect::<Vec<_>>();
     let row = Row::decode(bytes).map_err(|_| Error::Corrupt)?;
     let decoded = decode::decode(effective, &table.name, &columns, row).map_err(corrupt)?;
@@ -102,7 +125,7 @@ pub(crate) fn interpret<O: OwnerSeal>(
         },
         HistoricalRow::Credential(value) => HistoricalFact::Credential {
             meta: value.meta,
-            envelope: Secret::held(value.envelope.unwrap_or_default().to_vec()),
+            envelope: Secret::held(owned_bytes(value.envelope.unwrap_or_default())),
         },
         HistoricalRow::Denied {
             subject,
@@ -189,7 +212,7 @@ pub(crate) fn interpret<O: OwnerSeal>(
     Ok(SourceChunk {
         reader: descriptor(physical)?,
         family: fact.family(),
-        group: Secret::held(group.finish().to_vec()),
+        group: Secret::held(owned_bytes(&group.finish())),
         sequence: 0,
         complete: true,
         evidence: vec![SourceEvidence {
@@ -205,13 +228,11 @@ fn archival<O: OwnerSeal>(
     columns: &[&str],
     row: Row<'_>,
 ) -> Result<HistoricalFact<O>, Error> {
-    let values = row.cells().collect::<Vec<_>>();
     let cell = |name: &str| -> Result<Cell<'_>, Error> {
         columns
             .iter()
             .position(|found| *found == name)
-            .and_then(|at| values.get(at))
-            .copied()
+            .and_then(|at| row.cells().nth(at))
             .ok_or(Error::Corrupt)
     };
     let bytes = |name| -> Result<&[u8], Error> {
@@ -227,7 +248,7 @@ fn archival<O: OwnerSeal>(
         if cell(name)? == Cell::Null {
             Ok(None)
         } else {
-            text(name).map(|v| Some(v.to_owned()))
+            text(name).map(|v| Some(owned_text(v)))
         }
     };
     let timestamp = |name| -> Result<u64, Error> {
@@ -238,15 +259,15 @@ fn archival<O: OwnerSeal>(
     };
     Ok(match table {
         "schema_records" => HistoricalFact::Record {
-            schema: text("schema")?.to_owned(),
-            key: Secret::held(bytes("record_key")?.to_vec()),
-            value: Secret::held(bytes("value")?.to_vec()),
+            schema: owned_text(text("schema")?),
+            key: Secret::held(owned_bytes(bytes("record_key")?)),
+            value: Secret::held(owned_bytes(bytes("value")?)),
         },
         "plane_tokens" => {
             text("token")?;
             HistoricalFact::Token {
-                kind: text("kind")?.to_owned(),
-                token: Secret::held(bytes("token")?.to_vec()),
+                kind: owned_text(text("kind")?),
+                token: Secret::held(owned_bytes(bytes("token")?)),
                 expires_at: timestamp("expires_at")?,
             }
         }
@@ -270,8 +291,8 @@ fn archival<O: OwnerSeal>(
             };
             HistoricalFact::Receipt {
                 operation,
-                body: Secret::held(body.to_vec()),
-                answer: Secret::held(answer.to_vec()),
+                body: Secret::held(owned_bytes(body)),
+                answer: Secret::held(owned_bytes(answer)),
                 recorded_at: Some(timestamp("recorded_at")?),
                 expires_at_ms: None,
                 historical_digest,
@@ -301,13 +322,13 @@ fn archival<O: OwnerSeal>(
                 _ => return Err(Error::Corrupt),
             };
             HistoricalFact::History {
-                kind: text("kind")?.to_owned(),
-                id: id.to_owned(),
+                kind: owned_text(text("kind")?),
+                id: owned_text(id),
                 parent,
                 sequence,
                 timestamp: timestamp("ts")?,
                 disposition,
-                body: Secret::held(bytes("body")?.to_vec()),
+                body: Secret::held(owned_bytes(bytes("body")?)),
                 append,
             }
         }
