@@ -639,7 +639,7 @@ impl SqliteV4 {
             }
             namespaces.push(ns);
         }
-        namespaces.sort_unstable();
+        namespaces.sort();
         namespaces.dedup();
         // Check generation overflow before any effects. Store u64 as exact LE BLOB.
         let mut advances = reserve(namespaces.len())?;
