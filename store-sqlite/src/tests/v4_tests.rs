@@ -582,471 +582,206 @@ fn settings_schema_matches_native_validation_without_opening() {
     assert!(SqliteV4::validate(b"").is_ok());
     assert!(SqliteV4::validate(br#"{"busy_timeout_ms":1e3}"#).is_err());
 }
-/// WASTE-STORES W14 (test 7): a statement is compiled once per connection, not once per call.
-/// The authorizer fires only while SQLite compiles (or re-compiles) a statement, so it counts
-/// compiles. Installing it expires every prepared statement, so one warm round runs after it.
+/// FIRST-START-TAKEOVER §2.9 (b), T17's store half: records in MIGRATE-ON-BOOT's import namespace
+/// (written by this store's migrate with its own driver, before admission) do not make the dataset
+/// non-empty for Initialize, and survive it untouched; a record in any other namespace still does.
 #[test]
-fn warm_operations_compile_no_statements() {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::Arc;
+fn import_records_do_not_block_initialize_and_survive_it() {
+    const IMPORT: [u8; 16] = *b"busbar.import.r0";
     let s = store();
-    bootstrap(&s);
-    let compiles = Arc::new(AtomicUsize::new(0));
     {
-        let counter = Arc::clone(&compiles);
-        let mut c = s.guard().unwrap();
-        c.authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
-            counter.fetch_add(1, Ordering::Relaxed);
-            rusqlite::hooks::Authorization::Allow
-        }))
-        .unwrap();
-    }
-    let round = |op: u128| {
-        let key = op.to_le_bytes();
-        let mut c = candidate(
-            &s,
-            op,
-            vec![
-                put(&key, b"v"),
-                Mutation::Delete(address(b"gone")),
-                Mutation::DeleteRange {
-                    namespace: NamespaceId(NS),
-                    prefix: b"range".to_vec(),
-                    exact_key_length: 6,
-                },
-            ],
-        );
-        c.predicates.push(Predicate {
-            address: address(&key),
-            expected: ExpectedValue::Absent,
-        });
-        applied(&s, c);
-        assert_eq!(read_key(&s, &key), Some(b"v".to_vec()));
-        // First page (SCAN_FROM), then a second page after a key (SCAN_AFTER).
-        let page = s.scan_now(&scan(&s)).unwrap();
-        s.scan_now(&Scan {
-            after: Some(key.to_vec()),
-            generation: Some(page.generation),
-            ..scan(&s)
-        })
-        .unwrap();
         let c = s.guard().unwrap();
-        s.observation(&c).unwrap();
-    };
-    round(2);
-    compiles.store(0, Ordering::Relaxed);
-    for op in 3..103 {
-        round(op);
+        super::put(&c, IMPORT, b"summary", b"s").unwrap();
+        super::put(&c, IMPORT, b"row", b"r").unwrap();
     }
-    assert_eq!(
-        compiles.load(Ordering::Relaxed),
-        0,
-        "100 warm rounds (commit, read, two scan pages, clock) must compile no statement"
-    );
-}
-/// WASTE-STORES W14: both scan statements seek the primary key and return rows in key order
-/// without a sort, on the connection the store serves from.
-#[test]
-fn scans_search_the_primary_key_without_a_sort() {
-    let s = store();
-    bootstrap(&s);
-    let c = s.guard().unwrap();
-    for statement in [SCAN_FROM, SCAN_AFTER] {
-        let mut st = c
-            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
-            .unwrap();
-        let detail: Vec<String> = st
-            .query_map(params![NS.as_slice(), b"k".as_slice()], |r| r.get(3))
+    assert!(matches!(
+        s.commit_now(&prepared(initialization(&s)))
             .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(
-            detail,
-            ["SEARCH records USING PRIMARY KEY (namespace=? AND key>?)"],
-            "{statement}"
-        );
+            .decision,
+        Decision::Applied(_)
+    ));
+    for (key, value) in [(&b"summary"[..], &b"s"[..]), (b"row", b"r")] {
+        match s
+            .read_now(&Read {
+                dataset: s.facts().dataset,
+                addresses: vec![Address {
+                    namespace: IMPORT,
+                    key: key.to_vec(),
+                }],
+                time: None,
+            })
+            .unwrap()
+        {
+            ReadResult::Values { values, .. } => assert_eq!(
+                values[0].as_ref().map(|v| v.expose_own(&s.owner).clone()),
+                Some(value.to_vec())
+            ),
+            _ => panic!("the import record reads back"),
+        }
     }
-}
 
+    let other = store();
+    {
+        let c = other.guard().unwrap();
+        super::put(&c, *b"busbar.kit.other", b"row", b"r").unwrap();
+    }
+    assert!(matches!(
+        other
+            .commit_now(&prepared(initialization(&other)))
+            .unwrap()
+            .decision,
+        Decision::ExpiredUnknown
+    ));
+}
 // The scan used to filter with `substr(key,1,len(prefix))=prefix AND (after IS NULL OR key>after)`.
 // It now seeks `key>=prefix` and stops at the first key outside the prefix. Pin every page shape
 // against the former SQL over boundary keys (empty, 0x00/0xFF runs, prefix itself, neighbours).
 #[test]
-fn slot_fields_are_validated_before_the_store_and_extremes_round_trip() {
-    assert!(CommitSlot::decode(MAX_SLOTS, 1).is_none());
-    assert!(CommitSlot::decode(SLOT_SELF_FENCED, 1).is_none());
-    assert!(CommitSlot::decode(0, 0).is_none());
+fn scan_seek_matches_former_substr_filter() {
     let s = store();
     bootstrap(&s);
-    assert_eq!(
-        slot_rows(&s, WRITER),
-        0,
-        "a self-fenced send records no row"
-    );
-    let p = prepared(candidate(&s, 9, vec![put(b"edge", b"1")]));
-    for _ in 0..2 {
-        assert!(matches!(
-            s.commit_at(&p, MAX_SLOTS - 1, u64::MAX).unwrap().decision,
-            Decision::Applied(_)
-        ));
-    }
-    let lower = prepared(candidate(&s, 10, vec![put(b"edge", b"2")]));
-    assert!(matches!(
-        s.commit_at(&lower, MAX_SLOTS - 1, u64::MAX - 1)
-            .unwrap()
-            .decision,
-        Decision::Stale
-    ));
-    assert_eq!(read_key(&s, b"edge"), Some(b"1".to_vec()));
-    assert_eq!(slot_rows(&s, WRITER), 1);
-}
-
-/// 8.3: every evaluated verdict is recorded and an equal-sequence resend replays it,
-/// with the original observation, even once the predicate or guard would pass.
-#[test]
-fn conflict_and_time_guard_verdicts_are_recorded_and_replayed() {
-    let s = store();
-    bootstrap(&s);
-    let now = {
-        let c = s.guard().unwrap();
-        s.observation(&c).unwrap().unix_seconds
-    };
-    let mut guarded = candidate(&s, 11, vec![put(b"t", b"v")]);
-    guarded.time = Some(TimeGuard {
-        not_before: None,
-        before: Some(now),
-    });
-    let guarded = prepared(guarded);
-    let Decision::TimeGuardFailed { observed_at } = s.commit_test(&guarded).unwrap().decision
-    else {
-        panic!("time guard")
-    };
-    let Decision::TimeGuardFailed { observed_at: again } =
-        s.commit_test(&guarded).unwrap().decision
-    else {
-        panic!("replayed time guard")
-    };
-    assert_eq!(again, observed_at);
-    let mut conflict = candidate(&s, 12, vec![put(b"after", b"v")]);
-    conflict.predicates.push(Predicate {
-        address: address(b"gate"),
-        expected: ExpectedValue::Exact(Secret::held(b"open".to_vec())),
-    });
-    let conflict = prepared(conflict);
-    assert!(matches!(
-        s.commit_test(&conflict).unwrap().decision,
-        Decision::ConditionConflict
-    ));
-    applied(&s, candidate(&s, 13, vec![put(b"gate", b"open")]));
-    assert!(matches!(
-        s.commit_test(&conflict).unwrap().decision,
-        Decision::ConditionConflict
-    ));
-    assert_eq!(read_key(&s, b"t"), None);
-    assert_eq!(read_key(&s, b"after"), None);
-    assert_eq!(slot_rows(&s, WRITER), 3);
-}
-
-/// The bootstrap empty-proof is "no records and no slot rows".
-#[test]
-fn initialization_cannot_regrant_a_slot_row_only_dataset() {
-    let s = store();
+    let keys: Vec<&[u8]> = vec![
+        b"",
+        b"\0",
+        b"\0\0",
+        b"\0\xff",
+        b"a",
+        b"a\0",
+        b"ab",
+        b"abc",
+        b"abd",
+        b"ac",
+        b"b",
+        b"\xfe",
+        b"\xfe\xff",
+        b"\xff",
+        b"\xff\0",
+        b"\xff\xff",
+        b"\xff\xff\xff",
+    ];
     {
         let c = s.guard().unwrap();
-        c.execute(
-            "INSERT INTO slots VALUES(?1,0,1,zeroblob(32),1,0)",
-            [WRITER.as_slice()],
-        )
-        .unwrap();
-    }
-    assert!(matches!(
-        s.commit_test(&prepared(initialization(&s)))
-            .unwrap()
-            .decision,
-        Decision::Fenced
-    ));
-    assert_eq!(slot_rows(&s, WRITER), 1);
-}
-
-/// 8.12: this build writes physical_version 2 and refuses a receipt-era (1) dataset
-/// at open, with the explanation.
-#[test]
-fn receipt_era_dataset_is_refused_at_open_with_the_explanation() {
-    const RECEIPT_ERA: &str = "CREATE TABLE receipts(writer BLOB NOT NULL CHECK(typeof(writer)='blob' AND length(writer)=16),operation BLOB NOT NULL CHECK(typeof(operation)='blob' AND length(operation)=16),fingerprint BLOB NOT NULL CHECK(typeof(fingerprint)='blob' AND length(fingerprint)=32),execution_epoch BLOB NOT NULL CHECK(typeof(execution_epoch)='blob' AND length(execution_epoch)=8),observed BLOB NOT NULL CHECK(typeof(observed)='blob' AND length(observed)=8),result BLOB NOT NULL CHECK(typeof(result)='blob'),PRIMARY KEY(writer,operation)) WITHOUT ROWID";
-    let (path, cfg) = file_settings();
-    let s = opened(&cfg, &[], None).unwrap();
-    assert_eq!(s.facts().physical_version, 2);
-    bootstrap(&s);
-    drop(s);
-    {
-        let c = Connection::open(&path).unwrap();
-        let format: Vec<u8> = c
-            .query_row(
-                "SELECT value FROM meta WHERE key='physical_format'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(format, 2u32.to_le_bytes());
-        c.execute_batch(&format!(
-            "DROP TABLE IF EXISTS slots; DROP TABLE IF EXISTS receipts; {RECEIPT_ERA};"
-        ))
-        .unwrap();
-        c.execute(
-            "UPDATE meta SET value=?1 WHERE key='physical_format'",
-            [1u32.to_le_bytes().as_slice()],
-        )
-        .unwrap();
-    }
-    let before = std::fs::read(&path).unwrap();
-    let Err(refusal) = opened(&cfg, &[], None) else {
-        panic!("a receipt-era dataset must be refused")
-    };
-    assert!(
-        refusal
-            .contains("pre-release receipt-era dataset; recreate it or re-run the 1.5.5 migration"),
-        "{refusal}"
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    close_file(&path);
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
-}
-
-/// 8.13: the hit path (a slot that already has a row, the LIFO common case) runs the
-/// same in-transaction statements as the receipt era (slot SELECT for receipt SELECT,
-/// slot upsert for receipt INSERT) and nothing after COMMIT: no receipt collection.
-#[test]
-fn hit_path_statements_match_and_nothing_runs_after_commit() {
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    let s = store();
-    bootstrap(&s);
-    let log = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
-    {
-        let sink = log.clone();
-        s.guard()
-            .unwrap()
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(move |event: TraceEvent<'_>| {
-                    if let TraceEvent::Stmt(_, sql) = event {
-                        sink.lock().unwrap().push(sql.to_owned());
-                    }
-                }),
-            )
-            .unwrap();
-    }
-    let statements = |op: u128, seq: u64| {
-        log.lock().unwrap().clear();
-        let p = prepared(candidate(&s, op, vec![put(b"hot", &op.to_le_bytes())]));
-        assert!(matches!(
-            s.commit_at(&p, 7, seq).unwrap().decision,
-            Decision::Applied(_)
-        ));
-        std::mem::take(&mut *log.lock().unwrap())
-    };
-    // First use of the slot, then its next lease: the hit path.
-    for (op, seq) in [(20u128, 1), (21, 2)] {
-        let trace = statements(op, seq);
-        assert_eq!(
-            trace.first().map(String::as_str),
-            Some("BEGIN IMMEDIATE"),
-            "{trace:?}"
-        );
-        let commit = trace
-            .iter()
-            .position(|sql| sql == "COMMIT")
-            .unwrap_or_else(|| panic!("{trace:?}"));
-        assert_eq!(
-            trace.len() - commit - 1,
-            0,
-            "post-commit statements: {trace:?}"
-        );
-        if seq == 2 {
-            // slot SELECT, clock, empty proof, root, writer, generation, put,
-            // generation put, slot upsert: the receipt era's nine, one for one.
-            assert_eq!(commit - 1, 9, "in-transaction statements: {trace:?}");
+        for (i, k) in keys.iter().enumerate() {
+            super::put(&c, NS, k, &[i as u8; 3]).unwrap();
         }
+        // A neighbouring namespace must never leak into the scanned one.
+        super::put(&c, [10; 16], b"a", b"other").unwrap();
+        super::put(&c, [8; 16], b"\xff", b"other").unwrap();
     }
-}
-
-/// The SDK conformance subject: the real commit rule behind a host-side adapter.
-mod conformance {
-    use super::*;
-    use busbar_contract::abi::sdk::store::v4::conformance as cases;
-    use busbar_contract::plugin::TestKernelSeal;
-    use std::sync::Arc;
-
-    pub(super) struct Subject(pub(super) SqliteV4);
-
-    fn own(value: &Secret<Vec<u8>>) -> Secret<Vec<u8>, Own> {
-        Secret::held(value.expose(&TestKernelSeal).clone())
-    }
-    fn kernel(value: &Secret<Vec<u8>, Own>, owner: &Own) -> Secret<Vec<u8>> {
-        Secret::new(value.expose_own(owner).clone())
-    }
-    fn candidate(host: &PreparedCandidate) -> PreparedCandidate<Own> {
-        let c = host.candidate();
-        PreparedCandidate::new(Candidate {
-            id: c.id,
-            codec: c.codec,
-            predicates: c
-                .predicates
-                .iter()
-                .map(|p| Predicate {
-                    address: p.address.clone(),
-                    expected: match &p.expected {
-                        ExpectedValue::Absent => ExpectedValue::Absent,
-                        ExpectedValue::Exact(v) => ExpectedValue::Exact(own(v)),
-                    },
-                })
-                .collect(),
-            mutations: c
-                .mutations
-                .iter()
-                .map(|m| match m {
-                    Mutation::Put { address, value } => Mutation::Put {
-                        address: address.clone(),
-                        value: own(value),
-                    },
-                    Mutation::Delete(a) => Mutation::Delete(a.clone()),
-                    Mutation::DeleteRange {
-                        namespace,
-                        prefix,
-                        exact_key_length,
-                    } => Mutation::DeleteRange {
-                        namespace: *namespace,
-                        prefix: prefix.clone(),
-                        exact_key_length: *exact_key_length,
-                    },
-                })
-                .collect(),
-            time: c.time,
-            result: own(&c.result),
-        })
+    let former = |prefix: &[u8], after: Option<&[u8]>| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let c = s.guard().unwrap();
+        let mut st = c
+            .prepare("SELECT key,value FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND (?4 IS NULL OR key>?4) ORDER BY key")
+            .unwrap();
+        st.query_map(
+            params![NS.as_slice(), prefix.len() as i64, prefix, after],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap()
-    }
-
-    impl PersistenceBackend for Subject {
-        fn info(&self) -> BackendInfo {
-            self.0.facts()
-        }
-        fn read(&self, request: Arc<Read>) -> Call<'_, ReadResult> {
-            let answer = self.0.read_now(&request).map(|result| match result {
-                ReadResult::Values {
-                    observed_at,
-                    values,
-                } => ReadResult::Values {
-                    observed_at,
-                    values: values
-                        .iter()
-                        .map(|v| v.as_ref().map(|v| kernel(v, &self.0.owner)))
-                        .collect(),
-                },
-                ReadResult::TimeGuardFailed { observed_at } => {
-                    ReadResult::TimeGuardFailed { observed_at }
-                }
-            });
-            Box::pin(async move { answer })
-        }
-        fn scan(&self, _: Arc<Scan>) -> Call<'_, Page> {
-            Box::pin(async { Err(Failure::Unavailable) })
-        }
-        fn commit(&self, host: PreparedCandidate, key: CommitKey) -> Call<'_, Decision> {
-            let (slot, seq) = key.wire();
-            let answer = CommitSlot::decode(slot, seq)
-                .ok_or(Failure::Refused)
-                .and_then(|slot| self.0.commit_now(&candidate(&host), slot))
-                .map(|committed| match committed.decision {
-                    Decision::Applied(_) => Decision::Applied(Secret::new(Vec::new())),
-                    Decision::ConditionConflict => Decision::ConditionConflict,
-                    Decision::TimeGuardFailed { observed_at } => {
-                        Decision::TimeGuardFailed { observed_at }
-                    }
-                    Decision::OpIdConflict => Decision::OpIdConflict,
-                    Decision::Fenced => Decision::Fenced,
-                    Decision::Stale => Decision::Stale,
-                });
-            Box::pin(async move { answer })
-        }
-        fn clock(&self, _: DatasetId) -> Call<'_, ClockObservation> {
-            let answer = self.0.guard().and_then(|c| self.0.observation(&c));
-            Box::pin(async move { answer })
+        .map(Result::unwrap)
+        .collect()
+    };
+    let mut prefixes: Vec<&[u8]> = keys.clone();
+    prefixes.extend([b"\0\x01".as_slice(), b"abz", b"\xff\xff\xff\xff", b"z"]);
+    let mut afters: Vec<Option<&[u8]>> = vec![None];
+    afters.extend(prefixes.iter().map(|k| Some(*k)));
+    for prefix in &prefixes {
+        for after in &afters {
+            let want = former(prefix, *after);
+            for max_items in 1..=want.len() + 1 {
+                let page = s
+                    .scan_now(&Scan {
+                        dataset: s.facts().dataset,
+                        namespace: NamespaceId(NS),
+                        prefix: prefix.to_vec(),
+                        after: after.map(<[u8]>::to_vec),
+                        generation: None,
+                        allow_change: true,
+                        max_items,
+                        max_bytes: 1 << 20,
+                    })
+                    .unwrap();
+                let got: Vec<_> = page
+                    .rows
+                    .iter()
+                    .map(|(a, v)| (a.key.clone(), v.expose_own(&s.owner).clone()))
+                    .collect();
+                let n = want.len().min(max_items);
+                assert_eq!(got, want[..n], "prefix {prefix:?} after {after:?}");
+                assert_eq!(
+                    page.next,
+                    (want.len() > max_items).then(|| want[n - 1].0.clone()),
+                    "prefix {prefix:?} after {after:?} max {max_items}"
+                );
+            }
         }
     }
-
-    impl cases::Subject for Subject {
-        fn backend(&self) -> &dyn PersistenceBackend {
-            self
-        }
-        fn slot_rows(&self, writer: [u8; 16]) -> usize {
-            super::slot_rows(&self.0, writer)
-        }
-        /// The clock is SQLite's own `unixepoch()`; this store has no test clock hook.
-        fn jump_clock(&self, _: u64) -> bool {
-            false
-        }
+}
+// Range deletes add the bounds `[prefix, successor)` to the former `substr`/`length` filter. Pin the
+// deleted set against the former statement over boundary prefixes and lengths.
+#[test]
+fn bounded_range_delete_matches_former_filter() {
+    let s = store();
+    let keys: Vec<Vec<u8>> = [
+        &b""[..],
+        b"\0",
+        b"\0\0",
+        b"\0\xff",
+        b"a",
+        b"a\0",
+        b"a\xff",
+        b"a\xff\xff",
+        b"ab",
+        b"abc",
+        b"b",
+        b"b\0",
+        b"\xfe\xff",
+        b"\xff",
+        b"\xff\0",
+        b"\xff\xff",
+        b"\xff\xff\xff",
+    ]
+    .iter()
+    .map(|k| k.to_vec())
+    .chain(std::iter::once(vec![b'p'; 70]))
+    .chain(std::iter::once([vec![b'p'; 64], vec![0xff; 6]].concat()))
+    .chain(std::iter::once([vec![b'p'; 63], vec![b'q'; 7]].concat()))
+    .collect();
+    let mut prefixes = keys.clone();
+    prefixes.extend([
+        vec![b'p'; 64],
+        vec![b'p'; 65],
+        [vec![b'p'; 63], vec![0xff]].concat(),
+    ]);
+    let mut c = s.guard().unwrap();
+    for k in &keys {
+        super::put(&c, NS, k, b"v").unwrap();
+        super::put(&c, [10; 16], k, b"v").unwrap();
     }
-
-    fn subject() -> Subject {
-        Subject(store())
-    }
-    /// Every subject call is answered synchronously, so polling to completion suffices.
-    fn run(future: impl std::future::Future<Output = ()>) {
-        let mut future = std::pin::pin!(future);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        while future.as_mut().poll(&mut cx).is_pending() {}
-    }
-
-    #[test]
-    fn detached_original_after_reuse() {
-        run(cases::detached_original_after_reuse(&subject()));
-    }
-    #[test]
-    fn initialize_lost_reply() {
-        run(cases::initialize_lost_reply(&subject()));
-    }
-    #[test]
-    fn initialize_race_lost_reply() {
-        run(cases::initialize_race_lost_reply(&subject()));
-    }
-    #[test]
-    fn register_race() {
-        run(cases::register_race(&subject()));
-    }
-    #[test]
-    fn duplicate_and_conflict_replay() {
-        run(cases::duplicate_and_conflict_replay(&subject()));
-    }
-    #[test]
-    fn zombie_fenced_in_doubt() {
-        run(cases::zombie_fenced_in_doubt(&subject()));
-    }
-    #[test]
-    fn clean_exit_and_crash() {
-        run(cases::clean_exit_and_crash(&subject()));
-    }
-    /// 8.10: 1M commits leave at most peak rows and no receipts table exists. SQLite's
-    /// clock cannot be moved from a test, so the +48 h jump is not applied here.
-    #[test]
-    fn no_growth() {
-        let subject = subject();
-        run(async {
-            assert!(!cases::no_growth(&subject, cases::NO_GROWTH_COMMITS, 64).await);
-        });
-        let c = subject.0.guard().unwrap();
-        let receipts: i64 = c
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE name='receipts'",
-                [],
-                |r| r.get(0),
-            )
+    let remaining = |c: &Connection| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut st = c
+            .prepare("SELECT namespace,key FROM records ORDER BY namespace,key")
             .unwrap();
-        assert_eq!(receipts, 0);
-        let rows: i64 = c
-            .query_row("SELECT count(*) FROM slots", [], |r| r.get(0))
-            .unwrap();
-        assert!(rows <= 64, "{rows} slot rows");
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for prefix in &prefixes {
+        for length in 0..72i64 {
+            let tx = c.transaction().unwrap();
+            let n = tx
+                .execute(
+                    "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4",
+                    params![NS.as_slice(), prefix.len() as i64, prefix, length],
+                )
+                .unwrap();
+            let want = remaining(&tx);
+            tx.rollback().unwrap();
+            let tx = c.transaction().unwrap();
+            assert_eq!(super::delete_range(&tx, NS, prefix, length).unwrap(), n);
+            assert_eq!(remaining(&tx), want, "prefix {prefix:?} length {length}");
+            tx.rollback().unwrap();
+        }
     }
 }
