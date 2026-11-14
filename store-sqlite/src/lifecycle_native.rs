@@ -1473,22 +1473,22 @@ impl Session {
                 if capacity > bounds.bytes as usize {
                     return Err(Error::Bounds);
                 }
-                let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-                // Reserved to its size: appended through the SDK's one wiping growth path
-                // (LINT-RULES LR-117).
-                busbar_contract::secure::append(&mut bytes, &[1]);
-                busbar_contract::secure::append(&mut bytes, &reader.decoder_digest());
-                busbar_contract::secure::append(&mut bytes, &table.to_le_bytes());
-                busbar_contract::secure::append(
-                    &mut bytes,
-                    &u32::try_from(length)
-                        .map_err(|_| Error::Bounds)?
-                        .to_le_bytes(),
-                );
-                if let Some(position) = &position {
-                    busbar_contract::secure::append(&mut bytes, position.expose_own(owner));
+                // Allocated once to its exact size in the SDK's wiping buffer (LINT-RULES LR-117).
+                let mut bytes = busbar_contract::secure::SecureVec::with_capacity(capacity)
+                    .map_err(|_| Error::Bounds)?;
+                let length = u32::try_from(length).map_err(|_| Error::Bounds)?;
+                for part in [
+                    &[1][..],
+                    &reader.decoder_digest(),
+                    &table.to_le_bytes(),
+                    &length.to_le_bytes(),
+                    position
+                        .as_ref()
+                        .map_or(&[][..], |v| v.expose_own(owner).as_slice()),
+                ] {
+                    bytes.extend(part).map_err(|_| Error::Bounds)?;
                 }
-                Some(Secret::held(std::mem::take(&mut *bytes)))
+                Some(Secret::held(bytes.into_vec()))
             };
             let mut coverage = busbar_contract::persistence::archive::Hasher::new();
             coverage.update(&retained.frozen_digest);
