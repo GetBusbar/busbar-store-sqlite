@@ -14,6 +14,7 @@ fn native(error: NativeError) -> Error {
         NativeError::Unavailable => Error::Unavailable,
         NativeError::Pending => Error::Unknown,
         NativeError::Refused => Error::Refused,
+        NativeError::ReceiptEra => Error::UnsupportedFormat,
     }
 }
 fn facts(upgrade: &Upgrade) -> BackendInfo {
@@ -21,7 +22,7 @@ fn facts(upgrade: &Upgrade) -> BackendInfo {
         dataset: DatasetId(upgrade.target),
         atomic_domain: upgrade.atomic_domain,
         clock_authority: upgrade.clock_authority,
-        physical_version: 1,
+        physical_version: busbar_contract::abi::sdk::store::v4::slot::PHYSICAL_VERSION,
         durability: Durability::Local,
     }
 }
@@ -178,18 +179,22 @@ pub(super) fn run(store: &SqliteV4, request: &Request<Own>) -> Result<Response<O
                     .map_err(|_| Error::Corrupt)?,
             }))
         }
-        Request::Finish {
-            upgrade,
-            activation_receipt: proof,
-        } => {
+        Request::Finish { upgrade, decision } => {
             let target = session
                 .authenticate(upgrade.id, upgrade.authority.expose_own(&store.owner))
                 .map_err(native)?;
-            let proof_digest = proof_digest(proof, &store.owner)?;
-            let complete = proof.phase == CompletionPhase::Complete;
+            let complete = decision.phase == CompletionPhase::Complete;
+            let marker = lifecycle::completion_marker_address(upgrade.id);
+            // The host verified the proof (decision 185); this is only the atomic
+            // byte/digest precondition for the first write of a phase slot.
             session
-                .finish(upgrade.id, &proof_digest, complete, |c, target, _| {
-                    verify_receipt(c, target, proof, &store.owner)
+                .finish(upgrade.id, &decision.phase_digest, complete, |c| {
+                    stored_digest(
+                        c,
+                        &decision.checkpoint_address,
+                        &decision.checkpoint_value_digest,
+                    )?;
+                    stored_digest(c, &marker, &decision.marker_value_digest)
                 })
                 .map_err(native)?;
             let recovery = session.ready().map_err(native)?;
@@ -199,7 +204,7 @@ pub(super) fn run(store: &SqliteV4, request: &Request<Own>) -> Result<Response<O
             if complete {
                 Ok(Response::ServingReady(lifecycle::ServingReady {
                     recovery,
-                    completed_checkpoint_digest: proof.checkpoint_value_digest,
+                    completed_checkpoint_digest: decision.checkpoint_value_digest,
                 }))
             } else {
                 Ok(Response::RecoveryReady(recovery))
@@ -207,78 +212,25 @@ pub(super) fn run(store: &SqliteV4, request: &Request<Own>) -> Result<Response<O
         }
     }
 }
-fn proof_digest(proof: &lifecycle::ActivationReceipt<Own>, owner: &Own) -> Result<[u8; 32], Error> {
-    let mut bytes = b"SQLite activation proof/1\0".to_vec();
-    bytes.extend_from_slice(&proof.attempt.dataset.0);
-    bytes.extend_from_slice(&proof.attempt.writer_epoch.to_le_bytes());
-    bytes.extend_from_slice(&proof.attempt.writer);
-    bytes.extend_from_slice(&proof.attempt.execution_epoch.to_le_bytes());
-    bytes.extend_from_slice(&proof.attempt.operation);
-    bytes.extend_from_slice(&proof.candidate_fingerprint);
-    bytes.extend_from_slice(&busbar_contract::persistence::archive::digest(
-        proof.original_result.expose_own(owner),
-    ));
-    bytes.extend_from_slice(&proof.checkpoint_address.namespace);
-    bytes.extend_from_slice(&(proof.checkpoint_address.key.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&proof.checkpoint_address.key);
-    bytes.extend_from_slice(&proof.checkpoint_value_digest);
-    bytes.push(if proof.phase == CompletionPhase::Activation {
-        0
-    } else {
-        1
-    });
-    Ok(busbar_contract::persistence::archive::digest(&bytes))
-}
-fn verify_receipt(
+/// The stored record at `address` exists and its bytes hash to `expected`.
+fn stored_digest(
     c: &Connection,
-    target: &Upgrade,
-    proof: &lifecycle::ActivationReceipt<Own>,
-    owner: &Own,
+    address: &Address,
+    expected: &[u8; 32],
 ) -> Result<(), NativeError> {
-    if proof.attempt.dataset != DatasetId(target.target)
-        || proof.attempt.writer_epoch == 0
-        || proof.attempt.execution_epoch == 0
-    {
-        return Err(NativeError::Refused);
-    }
-    let (fingerprint,epoch,result):(Vec<u8>,Vec<u8>,Vec<u8>)=c.query_row("SELECT fingerprint,execution_epoch,result FROM receipts WHERE writer=?1 AND operation=?2 AND length(result)=?3",params![proof.attempt.writer.as_slice(),proof.attempt.operation.as_slice(),proof.original_result.expose_own(owner).len() as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_|NativeError::Refused)?;
-    let result = zeroize::Zeroizing::new(result);
-    if fingerprint != proof.candidate_fingerprint
-        || epoch != proof.attempt.execution_epoch.to_le_bytes()
-        || result.as_slice() != proof.original_result.expose_own(owner).as_slice()
-    {
-        return Err(NativeError::Refused);
-    }
-    let checkpoint: Vec<u8> = c
+    let value: Vec<u8> = c
         .query_row(
             "SELECT value FROM records WHERE namespace=?1 AND key=?2 AND length(value)<=67108864",
-            params![
-                proof.checkpoint_address.namespace.as_slice(),
-                proof.checkpoint_address.key
-            ],
+            params![address.namespace.as_slice(), address.key],
             |r| r.get(0),
         )
         .map_err(|_| NativeError::Refused)?;
-    let checkpoint = zeroize::Zeroizing::new(checkpoint);
-    if busbar_contract::persistence::archive::digest(&checkpoint) != proof.checkpoint_value_digest {
-        return Err(NativeError::Refused);
+    let value = zeroize::Zeroizing::new(value);
+    if busbar_contract::persistence::archive::digest(&value) == *expected {
+        Ok(())
+    } else {
+        Err(NativeError::Refused)
     }
-    // The native target must also carry the core admission locator. Its opaque
-    // content is interpreted by core; this layer only requires durable presence.
-    let marker: Vec<u8> = c
-        .query_row(
-            "SELECT value FROM records WHERE namespace=?1 AND key=?2 AND length(value)<=67108864",
-            params![
-                lifecycle::ADMISSION_NAMESPACE.as_slice(),
-                lifecycle::ADMISSION_KEY
-            ],
-            |r| r.get(0),
-        )
-        .map_err(|_| NativeError::Refused)?;
-    if marker.is_empty() {
-        return Err(NativeError::Refused);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
