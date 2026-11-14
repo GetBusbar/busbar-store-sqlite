@@ -38,9 +38,9 @@ repository = "https://github.com/GetBusbar/busbar-store-sqlite"
 needless_update = "allow"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "92601152796081efe686ee2b211d3eed20eff7a1" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "92601152796081efe686ee2b211d3eed20eff7a1" }
-# busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "facf98d8b6d5cc589315327130b0a3faf621c653" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "facf98d8b6d5cc589315327130b0a3faf621c653" }
+# busbar's root [workspace.dependencies], third-party rows, at 892773b8ed5d0cc78694bbcf5a10d89346ad61e6
 arc-swap = "1"
 async-trait = "0.1"
 aws-lc-sys = { version = "=0.47.0", default-features = false }
