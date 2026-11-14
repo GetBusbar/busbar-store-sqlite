@@ -582,38 +582,60 @@ fn settings_schema_matches_native_validation_without_opening() {
     assert!(SqliteV4::validate(b"").is_ok());
     assert!(SqliteV4::validate(br#"{"busy_timeout_ms":1e3}"#).is_err());
 }
+/// FIRST-START-TAKEOVER §2.9 (b), T17's store half: records in MIGRATE-ON-BOOT's import namespace
+/// (written by this store's migrate with its own driver, before admission) do not make the dataset
+/// non-empty for Initialize, and survive it untouched; a record in any other namespace still does.
+#[test]
+fn import_records_do_not_block_initialize_and_survive_it() {
+    const IMPORT: [u8; 16] = *b"busbar.import.r0";
+    let s = store();
+    {
+        let c = s.guard().unwrap();
+        super::put(&c, IMPORT, b"summary", b"s").unwrap();
+        super::put(&c, IMPORT, b"row", b"r").unwrap();
+    }
+    assert!(matches!(
+        s.commit_now(&prepared(initialization(&s)))
+            .unwrap()
+            .decision,
+        Decision::Applied(_)
+    ));
+    for (key, value) in [(&b"summary"[..], &b"s"[..]), (b"row", b"r")] {
+        match s
+            .read_now(&Read {
+                dataset: s.facts().dataset,
+                addresses: vec![Address {
+                    namespace: IMPORT,
+                    key: key.to_vec(),
+                }],
+                time: None,
+            })
+            .unwrap()
+        {
+            ReadResult::Values { values, .. } => assert_eq!(
+                values[0].as_ref().map(|v| v.expose_own(&s.owner).clone()),
+                Some(value.to_vec())
+            ),
+            _ => panic!("the import record reads back"),
+        }
+    }
 
-impl SqliteV4 {
-    /// Test-only commit: each operation keys its own slot (seq 1), so a resend of the
-    /// same op replays and another body at that op is OPID_CONFLICT; a candidate that
-    /// proves itself single-shot travels self-fenced.
-    pub(super) fn commit_test(
-        &self,
-        p: &PreparedCandidate<Own>,
-    ) -> Result<Committed<Own>, Failure> {
-        let slot = if SelfFenced::check(p).is_ok() {
-            CommitSlot::decode(SLOT_SELF_FENCED, 0)
-        } else {
-            let op = p.candidate().id.operation;
-            CommitSlot::decode(u32::from(u16::from_le_bytes([op[0], op[1]])), 1)
-        };
-        self.commit_now(p, slot.expect("valid test slot"))
+    let other = store();
+    {
+        let c = other.guard().unwrap();
+        super::put(&c, *b"busbar.kit.other", b"row", b"r").unwrap();
     }
-    /// Test-only commit at an explicit (slot, seq).
-    fn commit_at(
-        &self,
-        p: &PreparedCandidate<Own>,
-        slot: u32,
-        seq: u64,
-    ) -> Result<Committed<Own>, Failure> {
-        self.commit_now(p, CommitSlot::decode(slot, seq).expect("valid test slot"))
-    }
+    assert!(matches!(
+        other
+            .commit_now(&prepared(initialization(&other)))
+            .unwrap()
+            .decision,
+        Decision::ExpiredUnknown
+    ));
 }
-
-/// 8.9: the door decodes `(slot, seq)` into a `CommitSlot` before any read, so a slot
-/// at or above `MAX_SLOTS`, or a self-fenced send with a nonzero sequence, is refused
-/// before the store is called and touches nothing. The extremes the contract admits
-/// are stored exactly, including a u64 sequence in SQLite's signed INTEGER.
+// The scan used to filter with `substr(key,1,len(prefix))=prefix AND (after IS NULL OR key>after)`.
+// It now seeks `key>=prefix` and stops at the first key outside the prefix. Pin every page shape
+// against the former SQL over boundary keys (empty, 0x00/0xFF runs, prefix itself, neighbours).
 #[test]
 fn slot_fields_are_validated_before_the_store_and_extremes_round_trip() {
     assert!(CommitSlot::decode(MAX_SLOTS, 1).is_none());

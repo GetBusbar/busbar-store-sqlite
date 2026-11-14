@@ -95,7 +95,7 @@ const SCAN_FROM: &str = "SELECT key,value FROM records WHERE namespace=?1 AND ke
 const SCAN_AFTER: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>?2 ORDER BY key";
 const OBSERVE: &str = "SELECT unixepoch(),value FROM meta WHERE key='dataset'";
 const EMPTY: &str =
-    "SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM receipts)";
+    "SELECT NOT EXISTS(SELECT 1 FROM records WHERE namespace <> ?1) AND NOT EXISTS(SELECT 1 FROM receipts)";
 const RECEIPT: &str = "SELECT fingerprint,observed,result,execution_epoch FROM receipts WHERE writer=?1 AND operation=?2";
 const RECEIPT_INSERT: &str = "INSERT INTO receipts VALUES(?1,?2,?3,?4,?5,?6)";
 const WRITERS: &str = "SELECT key,value FROM records WHERE namespace=?1";
@@ -516,11 +516,10 @@ impl SqliteV4 {
                 decision,
             })
         };
-        let empty: bool = sql(tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM slots)",
-            [],
-            |row| row.get(0),
-        ))?;
+        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
+        // import namespace R, which this store's migrate fills before admission. Receipts all count.
+        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?
+            .query_row([&control::IMPORT_NAMESPACE.0[..]], |row| row.get(0)))?;
         let fresh = empty && control::initialization(r, self.facts().dataset);
         if !fresh {
             // Both lookups run before either decode verdict applies, as when they were owned copies.
