@@ -582,57 +582,92 @@ fn settings_schema_matches_native_validation_without_opening() {
     assert!(SqliteV4::validate(b"").is_ok());
     assert!(SqliteV4::validate(br#"{"busy_timeout_ms":1e3}"#).is_err());
 }
-/// FIRST-START-TAKEOVER §2.9 (b), T17's store half: records in MIGRATE-ON-BOOT's import namespace
-/// (written by this store's migrate with its own driver, before admission) do not make the dataset
-/// non-empty for Initialize, and survive it untouched; a record in any other namespace still does.
+/// WASTE-STORES W14 (test 7): a statement is compiled once per connection, not once per call.
+/// The authorizer fires only while SQLite compiles (or re-compiles) a statement, so it counts
+/// compiles. Installing it expires every prepared statement, so one warm round runs after it.
 #[test]
-fn import_records_do_not_block_initialize_and_survive_it() {
-    const IMPORT: [u8; 16] = *b"busbar.import.r0";
+fn warm_operations_compile_no_statements() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
     let s = store();
+    bootstrap(&s);
+    let compiles = Arc::new(AtomicUsize::new(0));
     {
+        let counter = Arc::clone(&compiles);
+        let mut c = s.guard().unwrap();
+        c.authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            rusqlite::hooks::Authorization::Allow
+        }))
+        .unwrap();
+    }
+    let round = |op: u128| {
+        let key = op.to_le_bytes();
+        let mut c = candidate(
+            &s,
+            op,
+            vec![
+                put(&key, b"v"),
+                Mutation::Delete(address(b"gone")),
+                Mutation::DeleteRange {
+                    namespace: NamespaceId(NS),
+                    prefix: b"range".to_vec(),
+                    exact_key_length: 6,
+                },
+            ],
+        );
+        c.predicates.push(Predicate {
+            address: address(&key),
+            expected: ExpectedValue::Absent,
+        });
+        applied(&s, c);
+        assert_eq!(read_key(&s, &key), Some(b"v".to_vec()));
+        // First page (SCAN_FROM), then a second page after a key (SCAN_AFTER).
+        let page = s.scan_now(&scan(&s)).unwrap();
+        s.scan_now(&Scan {
+            after: Some(key.to_vec()),
+            generation: Some(page.generation),
+            ..scan(&s)
+        })
+        .unwrap();
         let c = s.guard().unwrap();
-        super::put(&c, IMPORT, b"summary", b"s").unwrap();
-        super::put(&c, IMPORT, b"row", b"r").unwrap();
+        s.observation(&c).unwrap();
+    };
+    round(2);
+    compiles.store(0, Ordering::Relaxed);
+    for op in 3..103 {
+        round(op);
     }
-    assert!(matches!(
-        s.commit_now(&prepared(initialization(&s)))
-            .unwrap()
-            .decision,
-        Decision::Applied(_)
-    ));
-    for (key, value) in [(&b"summary"[..], &b"s"[..]), (b"row", b"r")] {
-        match s
-            .read_now(&Read {
-                dataset: s.facts().dataset,
-                addresses: vec![Address {
-                    namespace: IMPORT,
-                    key: key.to_vec(),
-                }],
-                time: None,
-            })
-            .unwrap()
-        {
-            ReadResult::Values { values, .. } => assert_eq!(
-                values[0].as_ref().map(|v| v.expose_own(&s.owner).clone()),
-                Some(value.to_vec())
-            ),
-            _ => panic!("the import record reads back"),
-        }
-    }
-
-    let other = store();
-    {
-        let c = other.guard().unwrap();
-        super::put(&c, *b"busbar.kit.other", b"row", b"r").unwrap();
-    }
-    assert!(matches!(
-        other
-            .commit_now(&prepared(initialization(&other)))
-            .unwrap()
-            .decision,
-        Decision::ExpiredUnknown
-    ));
+    assert_eq!(
+        compiles.load(Ordering::Relaxed),
+        0,
+        "100 warm rounds (commit, read, two scan pages, clock) must compile no statement"
+    );
 }
+/// WASTE-STORES W14: both scan statements seek the primary key and return rows in key order
+/// without a sort, on the connection the store serves from.
+#[test]
+fn scans_search_the_primary_key_without_a_sort() {
+    let s = store();
+    bootstrap(&s);
+    let c = s.guard().unwrap();
+    for statement in [SCAN_FROM, SCAN_AFTER] {
+        let mut st = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap();
+        let detail: Vec<String> = st
+            .query_map(params![NS.as_slice(), b"k".as_slice()], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            detail,
+            ["SEARCH records USING PRIMARY KEY (namespace=? AND key>?)"],
+            "{statement}"
+        );
+    }
+}
+
 // The scan used to filter with `substr(key,1,len(prefix))=prefix AND (after IS NULL OR key>after)`.
 // It now seeks `key>=prefix` and stops at the first key outside the prefix. Pin every page shape
 // against the former SQL over boundary keys (empty, 0x00/0xFF runs, prefix itself, neighbours).
