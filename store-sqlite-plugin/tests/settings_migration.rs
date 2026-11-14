@@ -85,7 +85,7 @@ fn assert_migration(migrate: impl Fn(&Value) -> MigrationAnswer, tag: &str) {
 }
 
 #[test]
-fn linked_migration_removes_ignored_license_before_resolution_without_open() {
+fn linked_migration_removes_ignored_retired_key_before_resolution_without_open() {
     assert_migration(
         |settings| {
             migrate::migrate_door(raw(busbar_store_sqlite::door), settings, "1.5.5")
@@ -97,7 +97,7 @@ fn linked_migration_removes_ignored_license_before_resolution_without_open() {
 }
 
 #[test]
-fn dropped_migration_removes_ignored_license_before_resolution_without_open() {
+fn dropped_migration_removes_ignored_retired_key_before_resolution_without_open() {
     let bytes = std::fs::read(cdylib()).unwrap();
     assert_migration(
         |settings| {
