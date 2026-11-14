@@ -460,7 +460,7 @@ impl SqliteV4 {
             [],
             |row| row.get(0),
         ))?;
-        let fresh = empty && control::initialization(r, self.facts().dataset);
+        let fresh = empty && control::initialization(p, self.facts().dataset);
         if !fresh {
             let root = get(&tx, control::NAMESPACE.0, control::DATASET_KEY)?;
             let writer = get(&tx, control::NAMESPACE.0, &control::writer_key(r.id.writer))?;
