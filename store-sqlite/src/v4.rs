@@ -90,8 +90,17 @@ fn successor<'a>(prefix: &[u8], out: &'a mut [u8; 64]) -> Option<&'a [u8]> {
 // primary key and stops at its first key outside the prefix, instead of filtering the namespace from
 // its start (which made deep pages and narrow prefixes O(namespace)). One lower bound per seek:
 // for `after >= prefix`, `key>after` implies `key>=prefix`; otherwise `key>=prefix` implies `key>after`.
-const SCAN_FROM: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>=?2 ORDER BY key";
-const SCAN_AFTER: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>?2 ORDER BY key";
+// `namespace=+?1`, not `namespace=?1` (WASTE-STORES W14 r5): on an ORDER BY query, SQLite's
+// whereLoopOutputAdjust probes every unused `col=?` term for a constant truth value, which reads
+// the bound value and so sets the statement's expmask (sqlite3VdbeReprepareOnBind). rusqlite clears
+// bindings each time a statement goes back to its cache, and clearing them expires an expmask'd
+// statement, so the scan recompiled on every call. Unary + keeps the bound value out of planning;
+// a parameter has no affinity or collation for it to change, so the results and the primary-key
+// seek are the same.
+const SCAN_FROM: &str =
+    "SELECT key,value FROM records WHERE namespace=+?1 AND key>=?2 ORDER BY key";
+const SCAN_AFTER: &str =
+    "SELECT key,value FROM records WHERE namespace=+?1 AND key>?2 ORDER BY key";
 const OBSERVE: &str = "SELECT unixepoch(),value FROM meta WHERE key='dataset'";
 const EMPTY: &str =
     "SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM receipts)";
