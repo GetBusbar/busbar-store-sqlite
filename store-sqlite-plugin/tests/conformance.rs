@@ -119,7 +119,7 @@ fn exercise(dropped: bool) {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(names, ["meta", "receipts", "records", "store_revision"]);
+    assert_eq!(names, ["meta", "records", "slots", "store_revision"]);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM store_revision", [], |r| r
             .get::<_, i64>(0))
