@@ -149,8 +149,7 @@ pub(super) fn run(store: &SqliteV4, request: &Request<Own>) -> Result<Response<O
             let info = facts(&target);
             let binding =
                 protected(session.authority().map_err(native)?).map_err(|_| Error::Bounds)?;
-            let connection = super::adopt(connection).map_err(|_| Error::Unavailable)?;
-            *store.connection.lock().map_err(|_| Error::Unavailable)? = connection;
+            *store.connection.lock().map_err(|_| Error::Unavailable)? = super::adopt(connection);
             *store.info.lock().map_err(|_| Error::Unavailable)? = info;
             store.enabled.store(true, Ordering::Release);
             Ok(Response::Target(lifecycle::TargetBinding {

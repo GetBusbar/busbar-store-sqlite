@@ -156,20 +156,10 @@ fn delete_range(
 /// Every statement above, plus BEGIN DEFERRED/IMMEDIATE, COMMIT and ROLLBACK, stays cached at once:
 /// rusqlite's default of 16 would evict and re-parse.
 const STATEMENTS: usize = 32;
-/// Set up a connection the store is about to serve from, once for its lifetime: size its
-/// statement cache, and turn on SQLite's query planner stability guarantee. Without it, SQLite
-/// marks a statement whose plan estimate looked at a bound value (the range delete's
-/// `substr(..)=?3` and `length(key)=?4` filters) to be recompiled whenever its bindings are
-/// cleared, which rusqlite does each time the statement goes back to the cache. The plan is the
-/// same either way; only the per-call recompile goes.
-fn adopt(c: Connection) -> Result<Connection, &'static str> {
+/// Size the statement cache of a connection the store is about to serve from.
+fn adopt(c: Connection) -> Connection {
     c.set_prepared_statement_cache_capacity(STATEMENTS);
-    c.set_db_config(
-        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
-        true,
-    )
-    .map_err(|_| "SQLite connection setup unavailable")?;
-    Ok(c)
+    c
 }
 /// Look one record up and hand its stored bytes, borrowed from the row, to `f`.
 fn with_value<T>(
@@ -231,11 +221,10 @@ impl SqliteV4 {
             let (connection, upgrade) = native
                 .selected()
                 .map_err(|_| "SQLite selected target unavailable")?;
-            let connection = adopt(connection)?;
             *self
                 .connection
                 .lock()
-                .map_err(|_| "SQLite session unavailable")? = connection;
+                .map_err(|_| "SQLite session unavailable")? = adopt(connection);
             *self.info.lock().map_err(|_| "SQLite session unavailable")? = BackendInfo {
                 dataset: DatasetId(upgrade.target),
                 atomic_domain: upgrade.atomic_domain,
@@ -256,11 +245,10 @@ impl SqliteV4 {
             &self.settings,
             matches!(native.inspection, crate::legacy::native::Inspection::Empty),
         )?;
-        let connection = adopt(connection)?;
         *self
             .connection
             .lock()
-            .map_err(|_| "SQLite session unavailable")? = connection;
+            .map_err(|_| "SQLite session unavailable")? = adopt(connection);
         *self.info.lock().map_err(|_| "SQLite session unavailable")? = info;
         self.enabled.store(true, Ordering::Release);
         Ok(())
@@ -303,11 +291,10 @@ impl SqliteV4 {
                     let (connection, upgrade) = native
                         .selected()
                         .map_err(|_| "SQLite recovery target unavailable")?;
-                    let connection = adopt(connection)?;
                     *self
                         .connection
                         .lock()
-                        .map_err(|_| "SQLite session unavailable")? = connection;
+                        .map_err(|_| "SQLite session unavailable")? = adopt(connection);
                     *self.info.lock().map_err(|_| "SQLite session unavailable")? = BackendInfo {
                         dataset: DatasetId(upgrade.target),
                         atomic_domain: upgrade.atomic_domain,
