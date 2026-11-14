@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
 const CONTROL: &str = "__busbar_upgrade";
-const TARGETS: &[&str] = &[CONTROL, "meta", "records", "receipts"];
+const TARGETS: &[&str] = &[CONTROL, "meta", "records", "slots"];
 const CONTROL_DDL: &str = "CREATE TABLE __busbar_upgrade(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,operation BLOB NOT NULL,route BLOB NOT NULL,target_format INTEGER NOT NULL,upgrade BLOB NOT NULL,source BLOB NOT NULL,target BLOB NOT NULL,atomic_domain BLOB NOT NULL,clock_authority BLOB NOT NULL,source_physical INTEGER NOT NULL,original_catalogue BLOB NOT NULL,guarded_catalogue BLOB NOT NULL,frozen_digest BLOB NOT NULL,phase INTEGER NOT NULL,activation BLOB,completion BLOB)";
 const CATALOGUE_BYTES: usize = 1024 * 1024;
 
@@ -21,6 +21,8 @@ pub(crate) enum Error {
     Unavailable,
     Pending,
     Refused,
+    /// A physical_version 1 (receipt-era) native dataset from a pre-release build.
+    ReceiptEra,
 }
 fn sql<T>(value: rusqlite::Result<T>) -> Result<T, Error> {
     value.map_err(|e| match e.sqlite_error_code() {
@@ -184,7 +186,7 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
         }
     }
     let format:Vec<u8>=c.query_row("SELECT value FROM meta WHERE key='physical_format' AND typeof(value)='blob' AND length(value)=4",[],|r|r.get(0)).map_err(|_|Error::Corrupt)?;
-    if format != 1u32.to_le_bytes() {
+    if format != crate::v4::PHYSICAL_VERSION.to_le_bytes() {
         return Err(Error::Unsupported);
     }
     if fresh {
@@ -200,6 +202,22 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
         }
     }
     Ok(true)
+}
+/// A pre-release native dataset at physical_version 1: its meta, records and receipts
+/// tables, with `physical_format` 1. Never upgraded in place (STORE-TRANSACTIONS §2.9).
+fn receipt_era(c: &Connection, catalog: &[Object]) -> Result<bool, Error> {
+    let table = |name: &str| catalog.iter().any(|o| o.kind == "table" && o.name == name);
+    if !(table("meta") && table("records") && table("receipts")) {
+        return Ok(false);
+    }
+    let format: Option<Vec<u8>> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key='physical_format'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    Ok(format.is_some_and(|v| v == crate::v4::RECEIPT_ERA_VERSION.to_le_bytes()))
 }
 pub(crate) fn install_empty_origin(c: &Connection) -> Result<(), Error> {
     let count: i64 = sql(c.query_row(
@@ -225,12 +243,12 @@ pub(crate) fn whole_empty(c: &Connection) -> Result<bool, Error> {
     if !current_schema(c)? {
         return Ok(false);
     }
-    let (records, receipts): (bool, bool) = sql(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM records),EXISTS(SELECT 1 FROM receipts)",
+    let (records, slots): (bool, bool) = sql(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM records),EXISTS(SELECT 1 FROM slots)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     ))?;
-    Ok(!records && !receipts)
+    Ok(!records && !slots)
 }
 fn guard_sql(table: &str, verb: &str) -> String {
     format!(
@@ -436,7 +454,10 @@ fn validate_durable(c: &Connection, d: &Durable) -> Result<(), Error> {
         ("dataset", d.upgrade.target.as_slice()),
         ("atomic_domain", d.upgrade.atomic_domain.as_slice()),
         ("clock_authority", d.upgrade.clock_authority.as_slice()),
-        ("physical_format", 1u32.to_le_bytes().as_slice()),
+        (
+            "physical_format",
+            crate::v4::PHYSICAL_VERSION.to_le_bytes().as_slice(),
+        ),
     ] {
         let value: Vec<u8> =
             sql(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)))?;
@@ -679,6 +700,9 @@ impl Session {
         ))?;
         sql(c.execute_batch("PRAGMA query_only=ON; BEGIN DEFERRED"))?;
         let catalog = catalogue(&c)?;
+        if receipt_era(&c, &catalog)? {
+            return Err(Error::ReceiptEra);
+        }
         let inspection = if catalog.is_empty() {
             if !uninitialized(&c)? {
                 return Err(Error::Unsupported);
@@ -808,7 +832,10 @@ impl Session {
                 ("dataset", upgrade.target.as_slice()),
                 ("atomic_domain", upgrade.atomic_domain.as_slice()),
                 ("clock_authority", upgrade.clock_authority.as_slice()),
-                ("physical_format", 1u32.to_le_bytes().as_slice()),
+                (
+                    "physical_format",
+                    crate::v4::PHYSICAL_VERSION.to_le_bytes().as_slice(),
+                ),
             ] {
                 sql(c.execute("INSERT INTO meta VALUES(?1,?2)", params![key, value]))?;
             }
@@ -885,16 +912,19 @@ impl Session {
         }
         Ok((c, upgrade))
     }
-    /// The caller supplies the contract-owned activation validator; this native
-    /// layer never guesses core checkpoint encodings or accepts receipt presence.
+    /// The fixed Finish compare-and-write (STORE-TRANSACTIONS decision 185 §1): the host
+    /// decided the proof; this layer only compares and writes the per-phase slot.
+    /// A filled slot replays an equal digest with no write and no precondition and
+    /// refuses any other. An empty slot (Complete also needs a filled Activation slot)
+    /// runs the caller's byte/digest `precondition`, then writes `phase_digest` once.
     pub(crate) fn finish(
         &mut self,
         id: [u8; 16],
-        receipt: &[u8],
+        phase_digest: &[u8],
         complete: bool,
-        validate: impl FnOnce(&Connection, &Upgrade, &[u8]) -> Result<(), Error>,
+        precondition: impl FnOnce(&Connection) -> Result<(), Error>,
     ) -> Result<Upgrade, Error> {
-        if receipt.is_empty() || receipt.len() > self.frame_bytes {
+        if phase_digest.is_empty() || phase_digest.len() > self.frame_bytes {
             return Err(Error::Bounds);
         }
         self.check(id)?;
@@ -911,14 +941,21 @@ impl Session {
             &durable.activation
         };
         if let Some(previous) = prior {
-            if previous != receipt {
+            if previous != phase_digest {
                 return Err(Error::Refused);
             }
+            // Replay of an applied Finish: success, nothing written.
+            sql(c.execute_batch("ROLLBACK"))?;
+            self.inspection = Inspection::InProgress(durable.upgrade.clone());
+            if complete {
+                self.snapshot = None;
+            }
+            return Ok(durable.upgrade);
         }
-        if complete && durable.upgrade.phase == 0 {
+        if complete && durable.activation.is_none() {
             return Err(Error::Refused);
         }
-        validate(&c, &durable.upgrade, receipt)?;
+        precondition(&c)?;
         let phase = if complete {
             2
         } else {
@@ -929,7 +966,7 @@ impl Session {
         } else {
             "UPDATE __busbar_upgrade SET phase=?1,activation=?2 WHERE id=1 AND upgrade=?3"
         };
-        sql(c.execute(statement, params![phase, receipt, id.as_slice()]))?;
+        sql(c.execute(statement, params![phase, phase_digest, id.as_slice()]))?;
         c.execute_batch("COMMIT").map_err(|_| Error::Pending)?;
         let upgrade = Upgrade {
             phase,
