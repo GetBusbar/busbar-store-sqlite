@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! LR-118's store cases (`abi::sdk::store::v4::conformance`) over the linked SQLite store. Red
-//! until STORE-TRANSACTIONS N8 deletes the 24 h receipts.
+//! LR-118's store cases (`abi::sdk::store::v4::conformance`) over the linked SQLite store,
+//! loaded through the plugin loader as core loads it.
 //!
-//! The count is exact (every row of every table, noise 0), so the growth case makes
-//! `EXACT_COMMITS` (10 000) commits and asserts zero growth: one row per commit would show as
-//! exactly 9 000 more, so this is as strict as 1M commits.
+//! The growth case makes `EXACT_COMMITS` (10 000) slotted commits over `PEAK` slots and asserts
+//! the writer holds at most `PEAK` slot rows: one row per commit would show as thousands more.
 use busbar_contract::abi::sdk::store::v4::conformance::{self, Subject};
 use busbar_contract::persistence::PersistenceBackend;
 use busbar_plugin_loader::dispatch::kinds::store_v4::StoreV4;
@@ -71,39 +70,34 @@ impl Drop for Sqlite {
 }
 
 impl Subject for Sqlite {
-    fn store(&self) -> Arc<dyn PersistenceBackend> {
-        self.store.clone()
+    fn backend(&self) -> &dyn PersistenceBackend {
+        self.store.as_ref()
     }
-    /// Rows across every table in the database file, read by an independent connection.
-    fn retained(&self) -> u64 {
+    /// The writer's slot rows, read by an independent read-only connection.
+    fn slot_rows(&self, writer: [u8; 16]) -> usize {
         let conn = rusqlite::Connection::open_with_flags(
             &self.db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
-        let tables = conn
-            .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM slots WHERE writer = ?1",
+                [writer.as_slice()],
+                |r| r.get(0),
+            )
             .unwrap();
-        let mut rows = 0_u64;
-        for table in tables {
-            let quoted = table.replace('"', "\"\"");
-            let n: i64 = conn
-                .query_row(&format!("SELECT count(*) FROM \"{quoted}\""), [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            rows += u64::try_from(n).unwrap();
-        }
-        rows
+        usize::try_from(n).unwrap()
     }
-    /// After STORE-TRANSACTIONS N8 this store's code reads no host clock; SQLite's `unixepoch()`
-    /// is the engine's own clock and out of reach.
-    fn jump(&self, _: std::time::Duration) {}
+    /// This store's code reads no host clock; SQLite's `unixepoch()` is the engine's own clock
+    /// and out of a test's reach.
+    fn jump_clock(&self, _: u64) -> bool {
+        false
+    }
 }
+
+const EXACT_COMMITS: usize = 10_000;
+const PEAK: u32 = 8;
 
 fn block<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
@@ -114,15 +108,15 @@ fn block<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 
 #[test]
-fn sqlite_store_state_does_not_grow_over_commits() {
+fn sqlite_store_slot_rows_do_not_grow_over_commits() {
     block(async {
-        conformance::state_does_not_grow_over_commits(&Sqlite::fresh("growth").await).await;
+        conformance::no_growth(&Sqlite::fresh("growth").await, EXACT_COMMITS, PEAK).await;
     });
 }
 
 #[test]
-fn sqlite_store_nothing_changes_after_clock_jump() {
+fn sqlite_store_clean_exit_leaves_no_rows_and_a_crash_keeps_its_peak() {
     block(async {
-        conformance::nothing_changes_after_clock_jump(&Sqlite::fresh("clock").await).await;
+        conformance::clean_exit_and_crash(&Sqlite::fresh("exit").await).await;
     });
 }
