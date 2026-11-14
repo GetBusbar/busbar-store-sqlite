@@ -7,6 +7,7 @@ use busbar_contract::abi::sdk::store::v4::backend::{Backend, CommitSlot, Committ
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
+use foldhash::HashMap;
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -919,6 +920,7 @@ impl Backend for SqliteV4 {
             connection: Mutex::new(
                 Connection::open_in_memory().map_err(|_| "SQLite preparation unavailable")?,
             ),
+            horizons: Mutex::new(HashMap::default()),
             info: Mutex::new(BackendInfo {
                 dataset: DatasetId([0; 16]),
                 atomic_domain: [0; 16],

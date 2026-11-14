@@ -22,6 +22,7 @@ crate-type = ["rlib"]
 # build that links this crate `[patch]`es the busbar git source to its own tree, so ONE copy of the
 # contract links.
 busbar-contract = { workspace = true }
+foldhash = { workspace = true }
 # `bundled` compiles SQLite from source so the plugin has no system libsqlite3 dependency at all.
 rusqlite = { workspace = true }
 serde_json = { workspace = true }

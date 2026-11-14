@@ -110,6 +110,33 @@ const KEYS: &[&str] = &[
     "deleted_at",
     "revision",
 ];
+const fn joined<const N: usize>(head: &[&'static str], tail: &[&'static str]) -> [&'static str; N] {
+    let mut out = [""; N];
+    let mut i = 0;
+    while i < head.len() {
+        out[i] = head[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < tail.len() {
+        out[i + j] = tail[j];
+        j += 1;
+    }
+    out
+}
+/// The development key table's columns: the released set plus the identity-provider additions.
+const KEYS_DEV: [&str; KEYS.len() + 5] = joined(
+    KEYS,
+    &[
+        "scope_grants",
+        "idp_subject",
+        "binding_mode",
+        "minted_by",
+        "idp_provider",
+    ],
+);
+/// The development metering table's columns: the released set plus the pricing instant.
+const METERING_DEV: [&str; METERING.len() + 1] = joined(METERING, &["priced_from_ms"]);
 const CREDENTIALS: &[&str] = &[
     "id",
     "key_id",
@@ -403,27 +430,10 @@ pub fn decode<'a>(
             _ => return Err(Error::Unsupported),
         }
     };
-    let adjusted;
     if dev && table == key_table {
-        adjusted = KEYS
-            .iter()
-            .copied()
-            .chain([
-                "scope_grants",
-                "idp_subject",
-                "binding_mode",
-                "minted_by",
-                "idp_provider",
-            ])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = &KEYS_DEV;
     } else if dev && table == "usage_metering" {
-        adjusted = METERING
-            .iter()
-            .copied()
-            .chain(["priced_from_ms"])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = &METERING_DEV;
     }
     let c = Columns::new(false, columns, row, expected)?;
     if table == key_table {
