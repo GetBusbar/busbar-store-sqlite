@@ -285,7 +285,7 @@ fn verify_receipt(
 mod tests {
     use super::*;
     #[test]
-    fn native_lifecycle_exact_receipt_independent_reopen_and_same_backend_serving() {
+    fn native_lifecycle_exact_checkpoint_independent_reopen_and_same_backend_serving() {
         let root = std::env::temp_dir().join(format!(
             "sqlite-lifecycle-receipt-{}",
             crate::v4::random()
@@ -381,7 +381,10 @@ mod tests {
                 namespace: [9; 16],
                 key: b"upgrade checkpoint".to_vec(),
             };
-            let apply = |op: u128, value: &[u8]| {
+            let marker = lifecycle::completion_marker_address(upgrade.reference.id);
+            // The activation candidate writes the checkpoint and the completion marker
+            // atomically. The marker bytes here do not decode: the store never judges it.
+            let apply = |op: u128, value: &[u8], marker_value: &[u8]| {
                 let candidate = crate::v4::tests::candidate(
                     &store,
                     op,
@@ -397,73 +400,158 @@ mod tests {
                             },
                             value: Secret::held(value.to_vec()),
                         },
+                        Mutation::Put {
+                            address: marker.clone(),
+                            value: Secret::held(marker_value.to_vec()),
+                        },
                     ],
                 );
-                let attempt = candidate.id;
                 let prepared = PreparedCandidate::new(candidate).unwrap();
-                let fingerprint = prepared.fingerprint();
                 assert!(matches!(
-                    store.commit_now(&prepared).unwrap().decision,
+                    store.commit_test(&prepared).unwrap().decision,
                     Decision::Applied(_)
                 ));
-                (attempt, fingerprint)
             };
-            let (attempt, fp) = apply(2, b"activation pending");
-            let mut proof = lifecycle::ActivationReceipt {
-                attempt,
-                candidate_fingerprint: [0; 32],
-                original_result: Secret::held(b"result".to_vec()),
-                checkpoint_address: checkpoint.clone(),
-                checkpoint_value_digest: busbar_contract::persistence::archive::digest(
-                    b"activation pending",
-                ),
-                phase: CompletionPhase::Activation,
+            let digest = busbar_contract::persistence::archive::digest;
+            // The durable control row: (phase, activation slot, completion slot).
+            let control = || -> (i64, Option<Vec<u8>>, Option<Vec<u8>>) {
+                rusqlite::Connection::open_with_flags(
+                    &source,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap()
+                .query_row(
+                    "SELECT phase,activation,completion FROM __busbar_upgrade WHERE id=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
             };
-            assert!(matches!(
+            let finish = |phase, phase_digest: [u8; 32], checkpoint: &[u8], marker: &[u8]| {
                 run(
                     &store,
                     &Request::Finish {
                         upgrade: upgrade.reference.clone(),
-                        activation_receipt: proof.clone()
-                    }
+                        decision: lifecycle::FinishDecision {
+                            phase,
+                            phase_digest,
+                            checkpoint_address: Address {
+                                namespace: [9; 16],
+                                key: b"upgrade checkpoint".to_vec(),
+                            },
+                            checkpoint_value_digest: digest(checkpoint),
+                            marker_value_digest: digest(marker),
+                        },
+                    },
+                )
+            };
+            const ACTIVATION: [u8; 32] = [0xA1; 32];
+            const COMPLETE: [u8; 32] = [0xC1; 32];
+            let pending_marker = b"undecodable activation marker";
+            apply(2, b"activation pending", pending_marker);
+            let before = control();
+            // Supplied digests that do not match the stored bytes are refused untouched.
+            for (checkpoint_bytes, marker_bytes) in [
+                (&b"another checkpoint"[..], &pending_marker[..]),
+                (&b"activation pending"[..], &b"another marker"[..]),
+            ] {
+                assert!(matches!(
+                    finish(
+                        CompletionPhase::Activation,
+                        ACTIVATION,
+                        checkpoint_bytes,
+                        marker_bytes
+                    ),
+                    Err(Error::Refused)
+                ));
+                assert_eq!(control(), before);
+            }
+            // A Complete needs a filled Activation slot.
+            assert!(matches!(
+                finish(
+                    CompletionPhase::Complete,
+                    COMPLETE,
+                    b"activation pending",
+                    pending_marker
                 ),
                 Err(Error::Refused)
             ));
-            proof.candidate_fingerprint = fp;
-            let Response::RecoveryReady(recovery) = run(
-                &store,
-                &Request::Finish {
-                    upgrade: upgrade.reference.clone(),
-                    activation_receipt: proof,
-                },
-            )
-            .unwrap() else {
+            assert_eq!(control(), before);
+            // A match writes the host's phase digest byte for byte, though the marker
+            // does not decode.
+            let Ok(Response::RecoveryReady(recovery)) = finish(
+                CompletionPhase::Activation,
+                ACTIVATION,
+                b"activation pending",
+                pending_marker,
+            ) else {
                 panic!("recovery ready")
             };
+            assert_eq!(recovery.activation_receipt_digest, ACTIVATION);
+            let activated = control();
+            assert_eq!(activated.1.as_deref(), Some(&ACTIVATION[..]));
+            assert_eq!(activated.2, None);
             store
                 .connect_binding(&lifecycle::OpenBinding::Recovery(recovery.clone()))
                 .unwrap();
             assert_eq!(store.facts(), target.info);
-            let (attempt, fp) = apply(3, b"complete");
-            let proof = lifecycle::ActivationReceipt {
-                attempt,
-                candidate_fingerprint: fp,
-                original_result: Secret::held(b"result".to_vec()),
-                checkpoint_address: checkpoint,
-                checkpoint_value_digest: busbar_contract::persistence::archive::digest(b"complete"),
-                phase: CompletionPhase::Complete,
+            let complete_marker = b"undecodable complete marker";
+            apply(3, b"complete", complete_marker);
+            // An equal-digest replay succeeds with no write and no precondition (the
+            // stored checkpoint has moved on); another digest is refused.
+            let Ok(Response::RecoveryReady(replayed)) = finish(
+                CompletionPhase::Activation,
+                ACTIVATION,
+                b"activation pending",
+                pending_marker,
+            ) else {
+                panic!("activation replay")
             };
-            let Response::ServingReady(ready) = run(
-                &store,
-                &Request::Finish {
-                    upgrade: upgrade.reference.clone(),
-                    activation_receipt: proof,
-                },
-            )
-            .unwrap() else {
+            assert_eq!(replayed, recovery);
+            assert_eq!(control(), activated);
+            assert!(matches!(
+                finish(
+                    CompletionPhase::Activation,
+                    [0xA2; 32],
+                    b"complete",
+                    complete_marker
+                ),
+                Err(Error::Refused)
+            ));
+            assert_eq!(control(), activated);
+            let Ok(Response::ServingReady(ready)) = finish(
+                CompletionPhase::Complete,
+                COMPLETE,
+                b"complete",
+                complete_marker,
+            ) else {
                 panic!("serving ready")
             };
+            assert_eq!(ready.completed_checkpoint_digest, digest(b"complete"));
+            // Complete leaves the Activation slot and RecoveryReady unchanged.
             assert_eq!(ready.recovery, recovery);
+            let completed = control();
+            assert_eq!(completed.1.as_deref(), Some(&ACTIVATION[..]));
+            assert_eq!(completed.2.as_deref(), Some(&COMPLETE[..]));
+            assert!(matches!(
+                finish(
+                    CompletionPhase::Complete,
+                    COMPLETE,
+                    b"complete",
+                    complete_marker
+                ),
+                Ok(Response::ServingReady(_))
+            ));
+            assert!(matches!(
+                finish(
+                    CompletionPhase::Complete,
+                    [0xC2; 32],
+                    b"complete",
+                    complete_marker
+                ),
+                Err(Error::Refused)
+            ));
+            assert_eq!(control(), completed);
             // The same connected native backend and original writer accept the
             // first serving mutation without a shutdown/reopen/reset.
             let candidate = crate::v4::tests::candidate(
@@ -473,7 +561,7 @@ mod tests {
             );
             assert!(matches!(
                 store
-                    .commit_now(&PreparedCandidate::new(candidate).unwrap())
+                    .commit_test(&PreparedCandidate::new(candidate).unwrap())
                     .unwrap()
                     .decision,
                 Decision::Applied(_)
