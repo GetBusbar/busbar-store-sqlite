@@ -455,9 +455,11 @@ impl SqliteV4 {
                 decision,
             })
         };
+        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
+        // import namespace R, which this store's migrate fills before admission. Receipts all count.
         let empty: bool = sql(tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM receipts)",
-            [],
+            "SELECT NOT EXISTS(SELECT 1 FROM records WHERE namespace <> ?1) AND NOT EXISTS(SELECT 1 FROM receipts)",
+            [&control::IMPORT_NAMESPACE.0[..]],
             |row| row.get(0),
         ))?;
         let fresh = empty && control::initialization(r, self.facts().dataset);
