@@ -333,6 +333,75 @@ impl SqliteV4 {
     ) -> Result<lifecycle::Response<Own>, lifecycle::Error> {
         bootstrap::run(self, request)
     }
+    fn collect_receipts(&self, c: &mut Connection, now: Instant) -> Result<(), Failure> {
+        let tx = sql(Tx::begin(c, IMMEDIATE))?;
+        let mut horizons = self.horizons.lock().map_err(|_| Failure::Unavailable)?;
+        let mut statement = sql(tx.prepare_cached(WRITERS))?;
+        let mut rows = sql(statement.query([control::NAMESPACE.0.as_slice()]))?;
+        let mut floors = reserve(0)?;
+        while let Some(row) = sql(rows.next())? {
+            let key = row
+                .get_ref(0)
+                .map_err(|_| Failure::Corrupt)?
+                .as_blob()
+                .map_err(|_| Failure::Corrupt)?;
+            let Some(control::Key::Writer(writer)) = control::Key::decode(key) else {
+                continue;
+            };
+            let value = row
+                .get_ref(1)
+                .map_err(|_| Failure::Corrupt)?
+                .as_blob()
+                .map_err(|_| Failure::Corrupt)?;
+            let retired = control::Writer::decode(value)
+                .ok_or(Failure::Corrupt)?
+                .retired_through;
+            horizons.try_reserve(1).map_err(|_| Failure::Overloaded)?;
+            let floor = horizons
+                .entry(writer)
+                .or_insert_with(|| Horizon::new(retired, now))
+                .observe(retired, now)?;
+            if floor > 0 {
+                floors.try_reserve(1).map_err(|_| Failure::Overloaded)?;
+                floors.push((writer, floor));
+            }
+        }
+        drop(rows);
+        drop(statement);
+        for (writer, floor) in floors {
+            let mut statement = sql(tx.prepare_cached(WRITER_RECEIPTS))?;
+            let mut rows = sql(statement.query([writer.as_slice()]))?;
+            let mut operations = reserve(0)?;
+            while let Some(row) = sql(rows.next())? {
+                let epoch = row
+                    .get_ref(1)
+                    .map_err(|_| Failure::Corrupt)?
+                    .as_blob()
+                    .map_err(|_| Failure::Corrupt)?;
+                let epoch = u64::from_le_bytes(epoch.try_into().map_err(|_| Failure::Corrupt)?);
+                if epoch <= floor {
+                    let operation: [u8; 16] = row
+                        .get_ref(0)
+                        .map_err(|_| Failure::Corrupt)?
+                        .as_blob()
+                        .map_err(|_| Failure::Corrupt)?
+                        .try_into()
+                        .map_err(|_| Failure::Corrupt)?;
+                    operations.try_reserve(1).map_err(|_| Failure::Overloaded)?;
+                    operations.push(operation);
+                }
+            }
+            drop(rows);
+            drop(statement);
+            if !operations.is_empty() {
+                let mut delete = sql(tx.prepare_cached(RECEIPT_DELETE))?;
+                for operation in operations {
+                    sql(delete.execute(params![writer.as_slice(), operation.as_slice()]))?;
+                }
+            }
+        }
+        tx.commit().map_err(|_| Failure::Unknown)
+    }
     fn dataset(&self, d: DatasetId) -> Result<(), Failure> {
         if d == self.facts().dataset {
             Ok(())
@@ -492,29 +561,24 @@ impl SqliteV4 {
     ) -> Result<Committed<Own>, Failure> {
         let r = p.candidate();
         let mut c = self.guard()?;
-        let tx = sql(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        // Steps 1-3: the slot row precedes dataset, clock, fence and predicate validation.
-        // IMMEDIATE already serializes writers, so the row read is the row written.
-        if let Some(index) = slot.slot() {
-            if let Some(row) = Self::slot_row(&tx, r.id.writer, index)? {
-                if slot.seq() < row.seq {
-                    return Ok(Committed {
-                        observed_at: self.observation(&tx)?,
-                        decision: Decision::Stale,
-                    });
-                }
-                if slot.seq() == row.seq {
-                    if row.fp != p.fingerprint() {
-                        return Ok(Committed {
-                            observed_at: self.observation(&tx)?,
-                            decision: Decision::OpIdConflict,
-                        });
-                    }
-                    let (decision, observed_at) = row.replay(self.facts().clock_authority);
-                    return Ok(Committed {
-                        observed_at,
-                        decision,
-                    });
+        let tx = sql(Tx::begin(&mut c, IMMEDIATE))?;
+        // Replay precedes dataset, clock, fence and predicate validation.
+        let prior = {
+            let mut statement = sql(tx.prepare_cached(RECEIPT))?;
+            let mut rows =
+                sql(statement.query(params![r.id.writer.as_slice(), r.id.operation.as_slice()]))?;
+            if let Some(row) = sql(rows.next())? {
+                let blob = |i| {
+                    row.get_ref(i)
+                        .map_err(|_| Failure::Corrupt)?
+                        .as_blob()
+                        .map_err(|_| Failure::Corrupt)
+                };
+                let fp: [u8; 32] = blob(0)?.try_into().map_err(|_| Failure::Corrupt)?;
+                let time = u64::from_le_bytes(blob(1)?.try_into().map_err(|_| Failure::Corrupt)?);
+                let epoch = u64::from_le_bytes(blob(3)?.try_into().map_err(|_| Failure::Corrupt)?);
+                if epoch == 0 {
+                    return Err(Failure::Corrupt);
                 }
             }
         }
@@ -526,8 +590,11 @@ impl SqliteV4 {
                 decision,
             })
         };
-        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?.query_row([], |row| row.get(0)))?;
-        let fresh = empty && control::initialization(p, self.facts().dataset);
+        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
+        // import namespace R, which this store's migrate fills before admission. Receipts all count.
+        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?
+            .query_row([&control::IMPORT_NAMESPACE.0[..]], |row| row.get(0)))?;
+        let fresh = empty && control::initialization(r, self.facts().dataset);
         if !fresh {
             // Both lookups run before either decode verdict applies, as when they were owned copies.
             let root = with_value(&tx, control::NAMESPACE.0, control::DATASET_KEY, |v| {
@@ -700,11 +767,17 @@ impl SqliteV4 {
             put(&tx, control::GENERATION_NAMESPACE.0, &ns, &n.to_le_bytes())
                 .map_err(|_| Failure::Unknown)?
         }
-        record(&*tx, Verdict::Applied)?;
-        for writer in closed {
-            sql(tx.execute("DELETE FROM slots WHERE writer=?1", [writer.as_slice()]))
-                .map_err(|_| Failure::Unknown)?;
-        }
+        sql(tx.prepare_cached(RECEIPT_INSERT).and_then(|mut s| {
+            s.execute(params![
+                r.id.writer.as_slice(),
+                r.id.operation.as_slice(),
+                p.fingerprint().as_slice(),
+                r.id.execution_epoch.to_le_bytes().as_slice(),
+                observed_at.unix_seconds.to_le_bytes().as_slice(),
+                r.result.expose_own(&self.owner).as_slice()
+            ])
+        }))
+        .map_err(|_| Failure::Unknown)?;
         // A COMMIT error can be ambiguous. Never turn it into a false refusal.
         tx.commit().map_err(|_| Failure::Unknown)?;
         answer(Decision::Applied(Secret::held(Vec::new())))
@@ -929,7 +1002,6 @@ impl Backend for SqliteV4 {
             connection: Mutex::new(
                 Connection::open_in_memory().map_err(|_| "SQLite preparation unavailable")?,
             ),
-            horizons: Mutex::new(HashMap::default()),
             info: Mutex::new(BackendInfo {
                 dataset: DatasetId([0; 16]),
                 atomic_domain: [0; 16],
