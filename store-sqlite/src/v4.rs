@@ -44,11 +44,10 @@ fn sql<T>(r: rusqlite::Result<T>) -> Result<T, Failure> {
     r.map_err(|_| Failure::Unavailable)
 }
 fn protected(v: &[u8]) -> Result<Value, Failure> {
-    let mut out = zeroize::Zeroizing::new(Vec::new());
-    out.try_reserve_exact(v.len())
+    let mut out = busbar_contract::secure::SecureVec::with_capacity(v.len())
         .map_err(|_| Failure::Overloaded)?;
-    busbar_contract::secure::append(&mut out, v);
-    Ok(Secret::held(std::mem::take(&mut *out)))
+    out.extend(v).map_err(|_| Failure::Overloaded)?;
+    Ok(Secret::held(out.into_vec()))
 }
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
     let mut v = Vec::new();
