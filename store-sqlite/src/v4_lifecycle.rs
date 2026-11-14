@@ -225,8 +225,8 @@ fn stored_digest(
             |r| r.get(0),
         )
         .map_err(|_| NativeError::Refused)?;
-    let value = zeroize::Zeroizing::new(value);
-    if busbar_contract::persistence::archive::digest(&value) == *expected {
+    let value = busbar_contract::secure::SecureVec::from(value);
+    if busbar_contract::persistence::archive::digest(value.as_slice()) == *expected {
         Ok(())
     } else {
         Err(NativeError::Refused)
