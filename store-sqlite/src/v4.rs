@@ -63,37 +63,141 @@ fn random() -> Result<[u8; 16], String> {
         }
     }
 }
-fn get(c: &Connection, ns: [u8; 16], key: &[u8]) -> Result<Option<Value>, Failure> {
-    let mut statement = sql(c.prepare("SELECT value FROM records WHERE namespace=?1 AND key=?2"))?;
+// Every statement on the read/scan/commit/clock path is compiled once per connection and kept in
+// rusqlite's per-connection statement cache (`prepare_cached`): same SQL text, same bindings, same
+// steps. A cached statement is reset and its bindings cleared when it returns to the cache.
+const GET: &str = "SELECT value FROM records WHERE namespace=?1 AND key=?2";
+const PUT: &str = "INSERT INTO records VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value";
+const DELETE: &str = "DELETE FROM records WHERE namespace=?1 AND key=?2";
+// Range deletes keep the exact `substr`/`length` filter and add the bounds it implies for every key it
+// can match (a BLOB starting with the prefix lies in `[prefix, successor)`), so SQLite seeks the run
+// instead of visiting the whole namespace. Same rows deleted, by construction.
+const DELETE_RANGE_FROM: &str =
+    "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4 AND key>=?3";
+const DELETE_RANGE_WITHIN: &str = "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4 AND key>=?3 AND key<?5";
+/// The least BLOB above every BLOB that starts with `prefix`, written into `out`; `None` when no
+/// such bound exists (empty or all-0xFF prefix) or it does not fit `out`.
+fn successor<'a>(prefix: &[u8], out: &'a mut [u8; 64]) -> Option<&'a [u8]> {
+    let end = prefix.iter().rposition(|b| *b != 0xFF)?;
+    let bound = out.get_mut(..=end)?;
+    bound.copy_from_slice(&prefix[..=end]);
+    bound[end] += 1;
+    Some(bound)
+}
+// Keys sharing a prefix form one contiguous run in BLOB (memcmp) order that starts at the prefix
+// itself, and `key>=prefix` also excludes every non-BLOB key (they sort below all BLOBs), exactly as
+// the former `substr(key,1,len(prefix))=prefix` filter did. So the scan seeks to the run on the
+// primary key and stops at its first key outside the prefix, instead of filtering the namespace from
+// its start (which made deep pages and narrow prefixes O(namespace)). One lower bound per seek:
+// for `after >= prefix`, `key>after` implies `key>=prefix`; otherwise `key>=prefix` implies `key>after`.
+const SCAN_FROM: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>=?2 ORDER BY key";
+const SCAN_AFTER: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>?2 ORDER BY key";
+const OBSERVE: &str = "SELECT unixepoch(),value FROM meta WHERE key='dataset'";
+const EMPTY: &str =
+    "SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM receipts)";
+const RECEIPT: &str = "SELECT fingerprint,observed,result,execution_epoch FROM receipts WHERE writer=?1 AND operation=?2";
+const RECEIPT_INSERT: &str = "INSERT INTO receipts VALUES(?1,?2,?3,?4,?5,?6)";
+const WRITERS: &str = "SELECT key,value FROM records WHERE namespace=?1";
+const WRITER_RECEIPTS: &str = "SELECT operation,execution_epoch FROM receipts WHERE writer=?1";
+const RECEIPT_DELETE: &str = "DELETE FROM receipts WHERE writer=?1 AND operation=?2";
+// rusqlite's `Transaction` parses its BEGIN/COMMIT/ROLLBACK text on every use. `Tx` runs the very
+// same statements from the cache and keeps the same rules: begin on construction, roll back on drop
+// while a transaction is still open (including after a failed COMMIT), never nest (`&mut`).
+const DEFERRED: &str = "BEGIN DEFERRED";
+const IMMEDIATE: &str = "BEGIN IMMEDIATE";
+struct Tx<'c>(&'c Connection);
+fn run(c: &Connection, statement: &str) -> rusqlite::Result<()> {
+    c.prepare_cached(statement)?.execute([]).map(drop)
+}
+impl<'c> Tx<'c> {
+    fn begin(c: &'c mut Connection, begin: &str) -> rusqlite::Result<Self> {
+        run(c, begin)?;
+        Ok(Self(c))
+    }
+    fn commit(self) -> rusqlite::Result<()> {
+        run(self.0, "COMMIT")
+    }
+}
+impl Drop for Tx<'_> {
+    fn drop(&mut self) {
+        if !self.0.is_autocommit() {
+            let _ = run(self.0, "ROLLBACK");
+        }
+    }
+}
+impl std::ops::Deref for Tx<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.0
+    }
+}
+fn delete_range(
+    c: &Connection,
+    ns: [u8; 16],
+    prefix: &[u8],
+    length: i64,
+) -> rusqlite::Result<usize> {
+    let mut upper = [0; 64];
+    let n = prefix.len() as i64;
+    match successor(prefix, &mut upper) {
+        Some(upper) => c.prepare_cached(DELETE_RANGE_WITHIN)?.execute(params![
+            ns.as_slice(),
+            n,
+            prefix,
+            length,
+            upper
+        ]),
+        None => {
+            c.prepare_cached(DELETE_RANGE_FROM)?
+                .execute(params![ns.as_slice(), n, prefix, length])
+        }
+    }
+}
+/// Every statement above, plus BEGIN DEFERRED/IMMEDIATE, COMMIT and ROLLBACK, stays cached at once:
+/// rusqlite's default of 16 would evict and re-parse.
+const STATEMENTS: usize = 24;
+/// Size the statement cache of a connection the store is about to serve from.
+fn adopt(c: Connection) -> Connection {
+    c.set_prepared_statement_cache_capacity(STATEMENTS);
+    c
+}
+/// Look one record up and hand its stored bytes, borrowed from the row, to `f`.
+fn with_value<T>(
+    c: &Connection,
+    ns: [u8; 16],
+    key: &[u8],
+    f: impl FnOnce(Option<&[u8]>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let mut statement = sql(c.prepare_cached(GET))?;
     let mut rows = sql(statement.query(params![ns.as_slice(), key]))?;
     let Some(row) = sql(rows.next())? else {
-        return Ok(None);
+        return f(None);
     };
     let value = row
         .get_ref(0)
         .map_err(|_| Failure::Corrupt)?
         .as_blob()
         .map_err(|_| Failure::Corrupt)?;
-    protected(value).map(Some)
+    f(Some(value))
 }
-fn generation(c: &Connection, ns: [u8; 16], own: &Own) -> Result<u64, Failure> {
-    let Some(v) = get(c, control::GENERATION_NAMESPACE.0, &ns)? else {
-        return Ok(0);
-    };
-    let n = u64::from_le_bytes(
-        v.expose_own(own)
-            .as_slice()
-            .try_into()
-            .map_err(|_| Failure::Corrupt)?,
-    );
-    if n == 0 {
-        Err(Failure::Corrupt)
-    } else {
-        Ok(n)
-    }
+fn get(c: &Connection, ns: [u8; 16], key: &[u8]) -> Result<Option<Value>, Failure> {
+    with_value(c, ns, key, |v| v.map(protected).transpose())
+}
+fn generation(c: &Connection, ns: [u8; 16]) -> Result<u64, Failure> {
+    with_value(c, control::GENERATION_NAMESPACE.0, &ns, |v| {
+        let Some(v) = v else {
+            return Ok(0);
+        };
+        let n = u64::from_le_bytes(v.try_into().map_err(|_| Failure::Corrupt)?);
+        if n == 0 {
+            Err(Failure::Corrupt)
+        } else {
+            Ok(n)
+        }
+    })
 }
 fn put(c: &Connection, ns: [u8; 16], key: &[u8], v: &[u8]) -> Result<(), Failure> {
-    sql(c.execute("INSERT INTO records VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",params![ns.as_slice(),key,v])).map(drop)
+    sql(sql(c.prepare_cached(PUT))?.execute(params![ns.as_slice(), key, v])).map(drop)
 }
 impl SqliteV4 {
     fn connect_now(&self) -> Result<(), String> {
@@ -120,7 +224,7 @@ impl SqliteV4 {
             *self
                 .connection
                 .lock()
-                .map_err(|_| "SQLite session unavailable")? = connection;
+                .map_err(|_| "SQLite session unavailable")? = adopt(connection);
             *self.info.lock().map_err(|_| "SQLite session unavailable")? = BackendInfo {
                 dataset: DatasetId(upgrade.target),
                 atomic_domain: upgrade.atomic_domain,
@@ -144,7 +248,7 @@ impl SqliteV4 {
         *self
             .connection
             .lock()
-            .map_err(|_| "SQLite session unavailable")? = connection;
+            .map_err(|_| "SQLite session unavailable")? = adopt(connection);
         *self.info.lock().map_err(|_| "SQLite session unavailable")? = info;
         self.enabled.store(true, Ordering::Release);
         Ok(())
@@ -190,7 +294,7 @@ impl SqliteV4 {
                     *self
                         .connection
                         .lock()
-                        .map_err(|_| "SQLite session unavailable")? = connection;
+                        .map_err(|_| "SQLite session unavailable")? = adopt(connection);
                     *self.info.lock().map_err(|_| "SQLite session unavailable")? = BackendInfo {
                         dataset: DatasetId(upgrade.target),
                         atomic_domain: upgrade.atomic_domain,
@@ -219,9 +323,9 @@ impl SqliteV4 {
         bootstrap::run(self, request)
     }
     fn collect_receipts(&self, c: &mut Connection, now: Instant) -> Result<(), Failure> {
-        let tx = sql(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let tx = sql(Tx::begin(c, IMMEDIATE))?;
         let mut horizons = self.horizons.lock().map_err(|_| Failure::Unavailable)?;
-        let mut statement = sql(tx.prepare("SELECT key,value FROM records WHERE namespace=?1"))?;
+        let mut statement = sql(tx.prepare_cached(WRITERS))?;
         let mut rows = sql(statement.query([control::NAMESPACE.0.as_slice()]))?;
         let mut floors = reserve(0)?;
         while let Some(row) = sql(rows.next())? {
@@ -254,8 +358,7 @@ impl SqliteV4 {
         drop(rows);
         drop(statement);
         for (writer, floor) in floors {
-            let mut statement =
-                sql(tx.prepare("SELECT operation,execution_epoch FROM receipts WHERE writer=?1"))?;
+            let mut statement = sql(tx.prepare_cached(WRITER_RECEIPTS))?;
             let mut rows = sql(statement.query([writer.as_slice()]))?;
             let mut operations = reserve(0)?;
             while let Some(row) = sql(rows.next())? {
@@ -279,11 +382,11 @@ impl SqliteV4 {
             }
             drop(rows);
             drop(statement);
-            for operation in operations {
-                sql(tx.execute(
-                    "DELETE FROM receipts WHERE writer=?1 AND operation=?2",
-                    params![writer.as_slice(), operation.as_slice()],
-                ))?;
+            if !operations.is_empty() {
+                let mut delete = sql(tx.prepare_cached(RECEIPT_DELETE))?;
+                for operation in operations {
+                    sql(delete.execute(params![writer.as_slice(), operation.as_slice()]))?;
+                }
             }
         }
         tx.commit().map_err(|_| Failure::Unknown)
@@ -314,11 +417,7 @@ impl SqliteV4 {
     // The first SELECT establishes the SQLite snapshot and samples SQLite's clock
     // together. Never sample an external clock then queue for a native transaction.
     fn observation(&self, c: &Connection) -> Result<ClockObservation, Failure> {
-        let now: i64 = sql(c.query_row(
-            "SELECT unixepoch(),value FROM meta WHERE key='dataset'",
-            [],
-            |r| r.get(0),
-        ))?;
+        let now: i64 = sql(sql(c.prepare_cached(OBSERVE))?.query_row([], |r| r.get(0)))?;
         Ok(ClockObservation {
             authority: self.facts().clock_authority,
             unix_seconds: u64::try_from(now).map_err(|_| Failure::Corrupt)?,
@@ -327,7 +426,7 @@ impl SqliteV4 {
     fn read_now(&self, r: &Read) -> Result<ReadResult<Own>, Failure> {
         self.dataset(r.dataset)?;
         let mut c = self.guard()?;
-        let tx = sql(c.transaction())?;
+        let tx = sql(Tx::begin(&mut c, DEFERRED))?;
         let observed_at = self.observation(&tx)?;
         if r.time.is_some_and(|t| !t.permits(observed_at.unix_seconds)) {
             return Ok(ReadResult::TimeGuardFailed { observed_at });
@@ -350,18 +449,17 @@ impl SqliteV4 {
             return Err(Failure::Refused);
         }
         let mut c = self.guard()?;
-        let tx = sql(c.transaction())?;
-        let g = generation(&tx, r.namespace.0, &self.owner)?;
+        let tx = sql(Tx::begin(&mut c, DEFERRED))?;
+        let g = generation(&tx, r.namespace.0)?;
         if !r.allow_change && r.generation.is_some_and(|v| v != g) {
             return Err(Failure::StaleScan);
         }
-        let mut stmt=sql(tx.prepare("SELECT key,value FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND (?4 IS NULL OR key>?4) ORDER BY key"))?;
-        let mut cursor = sql(stmt.query(params![
-            r.namespace.0.as_slice(),
-            r.prefix.len() as i64,
-            &r.prefix,
-            r.after
-        ]))?;
+        let (bound, statement) = match &r.after {
+            Some(after) if *after >= r.prefix => (after, SCAN_AFTER),
+            _ => (&r.prefix, SCAN_FROM),
+        };
+        let mut stmt = sql(tx.prepare_cached(statement))?;
+        let mut cursor = sql(stmt.query(params![r.namespace.0.as_slice(), bound]))?;
         let mut rows = reserve(r.max_items.min(256))?;
         let mut used = 0;
         let mut more = false;
@@ -371,6 +469,14 @@ impl SqliteV4 {
                 .map_err(|_| Failure::Corrupt)?
                 .as_blob()
                 .map_err(|_| Failure::Corrupt)?;
+            if !key.starts_with(&r.prefix) {
+                break;
+            }
+            // SQLite's substr() of a zero-length BLOB is NULL, so the former filter
+            // never matched the empty key, even under the empty prefix. It sorts first; skip it.
+            if key.is_empty() {
+                continue;
+            }
             let v = row
                 .get_ref(1)
                 .map_err(|_| Failure::Corrupt)?
@@ -410,10 +516,10 @@ impl SqliteV4 {
     fn commit_now(&self, p: &PreparedCandidate<Own>) -> Result<Committed<Own>, Failure> {
         let r = p.candidate();
         let mut c = self.guard()?;
-        let tx = sql(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let tx = sql(Tx::begin(&mut c, IMMEDIATE))?;
         // Replay precedes dataset, clock, fence and predicate validation.
         let prior = {
-            let mut statement=sql(tx.prepare("SELECT fingerprint,observed,result,execution_epoch FROM receipts WHERE writer=?1 AND operation=?2"))?;
+            let mut statement = sql(tx.prepare_cached(RECEIPT))?;
             let mut rows =
                 sql(statement.query(params![r.id.writer.as_slice(), r.id.operation.as_slice()]))?;
             if let Some(row) = sql(rows.next())? {
@@ -455,26 +561,22 @@ impl SqliteV4 {
                 decision,
             })
         };
-        let empty: bool = sql(tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM receipts)",
-            [],
-            |row| row.get(0),
-        ))?;
+        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?.query_row([], |row| row.get(0)))?;
         let fresh = empty && control::initialization(r, self.facts().dataset);
         if !fresh {
-            let root = get(&tx, control::NAMESPACE.0, control::DATASET_KEY)?;
-            let writer = get(&tx, control::NAMESPACE.0, &control::writer_key(r.id.writer))?;
+            // Both lookups run before either decode verdict applies, as when they were owned copies.
+            let root = with_value(&tx, control::NAMESPACE.0, control::DATASET_KEY, |v| {
+                Ok(v.map(control::Dataset::decode))
+            })?;
+            let writer = with_value(
+                &tx,
+                control::NAMESPACE.0,
+                &control::writer_key(r.id.writer),
+                |v| Ok(v.map(control::Writer::decode)),
+            )?;
             // Present malformed authority is corruption, never missing authority.
-            let root = root
-                .as_ref()
-                .map(|v| {
-                    control::Dataset::decode(v.expose_own(&self.owner)).ok_or(Failure::Corrupt)
-                })
-                .transpose()?;
-            let writer = writer
-                .as_ref()
-                .map(|v| control::Writer::decode(v.expose_own(&self.owner)).ok_or(Failure::Corrupt))
-                .transpose()?;
+            let root = root.map(|v| v.ok_or(Failure::Corrupt)).transpose()?;
+            let writer = writer.map(|v| v.ok_or(Failure::Corrupt)).transpose()?;
             if root.is_some_and(|v| v.id != self.facts().dataset) {
                 return Err(Failure::Corrupt);
             }
@@ -488,12 +590,16 @@ impl SqliteV4 {
             return answer(Decision::TimeGuardFailed { observed_at });
         }
         for pred in &r.predicates {
-            let old = get(&tx, pred.address.namespace, &pred.address.key)?;
-            let matches = match (&pred.expected, old.as_ref()) {
-                (ExpectedValue::Absent, None) => true,
-                (ExpectedValue::Exact(a), Some(b)) => a == b,
-                _ => false,
-            };
+            // The same constant-time comparison `Secret`'s `PartialEq` makes, on the borrowed row.
+            let matches = with_value(&tx, pred.address.namespace, &pred.address.key, |old| {
+                Ok(match (&pred.expected, old) {
+                    (ExpectedValue::Absent, None) => true,
+                    (ExpectedValue::Exact(a), Some(b)) => {
+                        busbar_contract::constant_time_eq(a.expose_own(&self.owner), b)
+                    }
+                    _ => false,
+                })
+            })?;
             if !matches {
                 return answer(Decision::ConditionConflict);
             }
@@ -521,13 +627,14 @@ impl SqliteV4 {
                 {
                     return Err(Failure::Refused);
                 }
-                let old = get(&tx, ns, key)?;
-                control::replacement(
-                    known,
-                    self.facts().dataset,
-                    old.as_ref().map(|v| v.expose_own(&self.owner).as_slice()),
-                    value.expose_own(&self.owner),
-                )?;
+                with_value(&tx, ns, key, |old| {
+                    control::replacement(
+                        known,
+                        self.facts().dataset,
+                        old,
+                        value.expose_own(&self.owner),
+                    )
+                })?;
             }
             namespaces.push(ns);
         }
@@ -538,7 +645,7 @@ impl SqliteV4 {
         for ns in namespaces {
             advances.push((
                 ns,
-                generation(&tx, ns, &self.owner)?
+                generation(&tx, ns)?
                     .checked_add(1)
                     .ok_or(Failure::Refused)?,
             ))
@@ -554,10 +661,9 @@ impl SqliteV4 {
                 )
                 .map_err(|_| Failure::Unknown)?,
                 Mutation::Delete(a) => {
-                    sql(tx.execute(
-                        "DELETE FROM records WHERE namespace=?1 AND key=?2",
-                        params![a.namespace.as_slice(), &a.key],
-                    ))
+                    sql(tx
+                        .prepare_cached(DELETE)
+                        .and_then(|mut s| s.execute(params![a.namespace.as_slice(), &a.key])))
                     .map_err(|_| Failure::Unknown)?;
                 }
                 Mutation::DeleteRange {
@@ -567,7 +673,8 @@ impl SqliteV4 {
                 } => {
                     // SQLite cannot hold a key with a byte length above i64::MAX.
                     if let Ok(length) = i64::try_from(*exact_key_length) {
-                        sql(tx.execute("DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4",params![namespace.0.as_slice(),prefix.len() as i64,prefix,length])).map_err(|_| Failure::Unknown)?;
+                        sql(delete_range(&tx, namespace.0, prefix, length))
+                            .map_err(|_| Failure::Unknown)?;
                     }
                 }
             }
@@ -576,17 +683,16 @@ impl SqliteV4 {
             put(&tx, control::GENERATION_NAMESPACE.0, &ns, &n.to_le_bytes())
                 .map_err(|_| Failure::Unknown)?
         }
-        sql(tx.execute(
-            "INSERT INTO receipts VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
+        sql(tx.prepare_cached(RECEIPT_INSERT).and_then(|mut s| {
+            s.execute(params![
                 r.id.writer.as_slice(),
                 r.id.operation.as_slice(),
                 p.fingerprint().as_slice(),
                 r.id.execution_epoch.to_le_bytes().as_slice(),
                 observed_at.unix_seconds.to_le_bytes().as_slice(),
                 r.result.expose_own(&self.owner).as_slice()
-            ],
-        ))
+            ])
+        }))
         .map_err(|_| Failure::Unknown)?;
         // A COMMIT error can be ambiguous. Never turn it into a false refusal.
         tx.commit().map_err(|_| Failure::Unknown)?;
