@@ -30,8 +30,11 @@ busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 # Dev-only: native persistence calls are asynchronous.
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 busbar-contract = { workspace = true, features = ["test-seal"] }
+# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
+busbar-kernel = { workspace = true, features = ["test-support"] }
+async-trait = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_SQLITE_CDYLIB", "BUSBAR_BOOTSTRAP_TEST_STORE_PLUGIN"]
