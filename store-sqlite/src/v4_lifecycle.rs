@@ -164,15 +164,7 @@ pub(super) fn run(store: &SqliteV4, request: &Request<Own>) -> Result<Response<O
                 .map_err(native)?;
             let (source, _) = session.frozen_view().map_err(native)?;
             let mut nonce = [0; 32];
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: the upgrade fence nonce is drawn once per upgrade attempt"
-            )]
             getrandom::fill(&mut nonce).map_err(|_| Error::Unavailable)?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: the fence observation is assembled once per upgrade attempt"
-            )]
             let mut observation = actual.frozen_digest.to_vec();
             observation.extend_from_slice(&source.native_anchor);
             observation.extend_from_slice(&nonce);
@@ -216,10 +208,6 @@ pub(super) fn run(store: &SqliteV4, request: &Request<Own>) -> Result<Response<O
     }
 }
 fn proof_digest(proof: &lifecycle::ActivationReceipt<Own>, owner: &Own) -> Result<[u8; 32], Error> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the activation proof digest is computed once per upgrade activation"
-    )]
     let mut bytes = b"SQLite activation proof/1\0".to_vec();
     bytes.extend_from_slice(&proof.attempt.dataset.0);
     bytes.extend_from_slice(&proof.attempt.writer_epoch.to_le_bytes());

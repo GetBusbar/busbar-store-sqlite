@@ -42,14 +42,6 @@ struct SqliteV4 {
 fn sql<T>(r: rusqlite::Result<T>) -> Result<T, Failure> {
     r.map_err(|_| Failure::Unavailable)
 }
-fn text(e: &impl std::fmt::Display) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal text is rendered only when opening the database fails"
-    )]
-    let rendered: String = e.to_string();
-    rendered
-}
 fn protected(v: &[u8]) -> Result<Value, Failure> {
     let mut out = zeroize::Zeroizing::new(Vec::new());
     out.try_reserve_exact(v.len())
@@ -65,10 +57,6 @@ fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
 fn random() -> Result<[u8; 16], String> {
     loop {
         let mut v = [0; 16];
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: dataset identities are drawn once when an empty database is initialised"
-        )]
         getrandom::fill(&mut v).map_err(|_| "OS entropy unavailable")?;
         if v != [0; 16] {
             return Ok(v);
@@ -714,36 +702,27 @@ impl SqliteV4 {
     }
 }
 fn settings(input: &[u8]) -> Result<(crate::settings::Settings, usize), String> {
-    #[expect(
-        clippy::disallowed_types,
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "config: the operator settings document is parsed once when an instance opens"
-    )]
-    let parsed = {
-        let mut config: serde_json::Value = if input.trim_ascii().is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_slice(input).map_err(|e| e.to_string())?
-        };
-        let budget = if let Some(value) = config
-            .as_object_mut()
-            .and_then(|v| v.remove("input_budget_bytes"))
-        {
-            value
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .ok_or("input_budget_bytes must be a positive usize")?
-        } else {
-            usize::MAX
-        };
-        (
-            crate::settings::Settings::parse(&config.to_string())?,
-            budget,
-        )
+    let mut config: serde_json::Value = if input.trim_ascii().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(input).map_err(|e| e.to_string())?
     };
-    Ok(parsed)
+    let budget = if let Some(value) = config
+        .as_object_mut()
+        .and_then(|v| v.remove("input_budget_bytes"))
+    {
+        value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or("input_budget_bytes must be a positive usize")?
+    } else {
+        usize::MAX
+    };
+    Ok((
+        crate::settings::Settings::parse(&config.to_string())?,
+        budget,
+    ))
 }
 fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInfo), String> {
     let (s, _budget) = settings(s)?;
@@ -754,7 +733,7 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
     if std::fs::metadata(&s.db_path).is_ok_and(|m| m.len() > 0) {
         let inspect =
             Connection::open_with_flags(&s.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| text(&e))?;
+                .map_err(|e| e.to_string())?;
         if !crate::legacy::native::uninitialized(&inspect)
             .map_err(|_| "SQLite inspection unavailable")?
             && !crate::legacy::native::current_schema(&inspect)
@@ -778,20 +757,16 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
             Err(_) => return Err("SQLite file creation unavailable".into()),
         }
     }
-    let mut c = Connection::open(&s.db_path).map_err(|e| text(&e))?;
+    let mut c = Connection::open(&s.db_path).map_err(|e| e.to_string())?;
     c.busy_timeout(std::time::Duration::from_millis(s.busy_timeout_ms as u64))
-        .map_err(|e| text(&e))?;
+        .map_err(|e| e.to_string())?;
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| text(&e))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the schema listing is read once when the database file is opened"
-    )]
+        .map_err(|e| e.to_string())?;
     let schema: Vec<(String, String)> = tx
         .prepare("SELECT name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name")
         .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
-        .map_err(|e| text(&e))?;
+        .map_err(|e| e.to_string())?;
     let ids = if schema.is_empty() {
         if !crate::legacy::native::uninitialized(&tx)
             .map_err(|_| "SQLite inspection unavailable")?
@@ -799,7 +774,7 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
             return Err("SQLite empty source changed".into());
         }
         let ids = [random()?, random()?, random()?];
-        tx.execute_batch(DDL).map_err(|e| text(&e))?;
+        tx.execute_batch(DDL).map_err(|e| e.to_string())?;
         for (key, v) in [
             ("dataset", ids[0].as_slice()),
             ("atomic_domain", ids[1].as_slice()),
@@ -807,7 +782,7 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
             ("physical_format", &1u32.to_le_bytes()),
         ] {
             tx.execute("INSERT INTO meta VALUES(?1,?2)", params![key, v])
-                .map_err(|e| text(&e))?;
+                .map_err(|e| e.to_string())?;
         }
         ids
     } else {
@@ -849,14 +824,14 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
     {
         return Err("SQLite empty source changed".into());
     }
-    tx.commit().map_err(|e| text(&e))?;
+    tx.commit().map_err(|e| e.to_string())?;
     let memory: bool = c
         .query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name='main'",
             [],
             |r| r.get(0),
         )
-        .map_err(|e| text(&e))?;
+        .map_err(|e| e.to_string())?;
     let mode: String = c
         .query_row(
             if memory {
@@ -867,12 +842,12 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
             [],
             |r| r.get(0),
         )
-        .map_err(|e| text(&e))?;
+        .map_err(|e| e.to_string())?;
     c.execute_batch("PRAGMA synchronous=FULL")
-        .map_err(|e| text(&e))?;
+        .map_err(|e| e.to_string())?;
     let sync: i64 = c
         .query_row("PRAGMA synchronous", [], |r| r.get(0))
-        .map_err(|e| text(&e))?;
+        .map_err(|e| e.to_string())?;
     if sync != 2 || (!memory && mode != "wal") || (memory && mode != "memory") {
         return Err("SQLite durability configuration not effective".into());
     }
@@ -892,29 +867,6 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
     ))
 }
 
-fn reference_settings(s: &[u8], db_path: &std::path::Path) -> Result<Vec<u8>, String> {
-    #[expect(
-        clippy::disallowed_types,
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "config: the reference settings document is rendered once when an instance opens"
-    )]
-    let rendered = {
-        let mut value: serde_json::Value =
-            serde_json::from_slice(s).unwrap_or_else(|_| serde_json::json!({}));
-        if !value.is_object() {
-            value = serde_json::json!({});
-        }
-        value["db_path"] = serde_json::Value::String(
-            db_path
-                .to_str()
-                .ok_or("SQLite path unsupported")?
-                .to_owned(),
-        );
-        serde_json::to_vec(&value).map_err(|_| "SQLite settings unavailable")?
-    };
-    Ok(rendered)
-}
 impl Backend for SqliteV4 {
     type Owner = Own;
     fn owner(&self) -> &Own {
@@ -934,10 +886,6 @@ impl Backend for SqliteV4 {
         _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
         let (settings, budget) = settings(s)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is rendered only when opening the database fails"
-        )]
         let native = crate::legacy::native::Session::inspect(
             std::path::Path::new(&settings.db_path),
             settings.busy_timeout_ms as u64,
@@ -947,7 +895,21 @@ impl Backend for SqliteV4 {
         Ok(Self {
             owner: Own::here(),
             budget,
-            settings: reference_settings(s, native.database_name())?,
+            settings: {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(s).unwrap_or_else(|_| serde_json::json!({}));
+                if !value.is_object() {
+                    value = serde_json::json!({});
+                }
+                value["db_path"] = serde_json::Value::String(
+                    native
+                        .database_name()
+                        .to_str()
+                        .ok_or("SQLite path unsupported")?
+                        .to_owned(),
+                );
+                serde_json::to_vec(&value).map_err(|_| "SQLite settings unavailable")?
+            },
             native: Mutex::new(native),
             enabled: AtomicBool::new(false),
             connection: Mutex::new(
