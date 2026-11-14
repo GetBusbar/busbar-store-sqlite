@@ -8,8 +8,8 @@ use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
+use foldhash::HashMap;
 use rusqlite::{params, Connection, TransactionBehavior};
-use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -46,7 +46,7 @@ fn protected(v: &[u8]) -> Result<Value, Failure> {
     let mut out = zeroize::Zeroizing::new(Vec::new());
     out.try_reserve_exact(v.len())
         .map_err(|_| Failure::Overloaded)?;
-    out.extend_from_slice(v);
+    busbar_contract::secure::append(&mut out, v);
     Ok(Secret::held(std::mem::take(&mut *out)))
 }
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
@@ -90,11 +90,20 @@ fn successor<'a>(prefix: &[u8], out: &'a mut [u8; 64]) -> Option<&'a [u8]> {
 // primary key and stops at its first key outside the prefix, instead of filtering the namespace from
 // its start (which made deep pages and narrow prefixes O(namespace)). One lower bound per seek:
 // for `after >= prefix`, `key>after` implies `key>=prefix`; otherwise `key>=prefix` implies `key>after`.
-const SCAN_FROM: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>=?2 ORDER BY key";
-const SCAN_AFTER: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>?2 ORDER BY key";
+// `namespace=+?1`, not `namespace=?1` (WASTE-STORES W14 r5): on an ORDER BY query, SQLite's
+// whereLoopOutputAdjust probes every unused `col=?` term for a constant truth value, which reads
+// the bound value and so sets the statement's expmask (sqlite3VdbeReprepareOnBind). rusqlite clears
+// bindings each time a statement goes back to its cache, and clearing them expires an expmask'd
+// statement, so the scan recompiled on every call. Unary + keeps the bound value out of planning;
+// a parameter has no affinity or collation for it to change, so the results and the primary-key
+// seek are the same.
+const SCAN_FROM: &str =
+    "SELECT key,value FROM records WHERE namespace=+?1 AND key>=?2 ORDER BY key";
+const SCAN_AFTER: &str =
+    "SELECT key,value FROM records WHERE namespace=+?1 AND key>?2 ORDER BY key";
 const OBSERVE: &str = "SELECT unixepoch(),value FROM meta WHERE key='dataset'";
 const EMPTY: &str =
-    "SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM receipts)";
+    "SELECT NOT EXISTS(SELECT 1 FROM records WHERE namespace <> ?1) AND NOT EXISTS(SELECT 1 FROM receipts)";
 const RECEIPT: &str = "SELECT fingerprint,observed,result,execution_epoch FROM receipts WHERE writer=?1 AND operation=?2";
 const RECEIPT_INSERT: &str = "INSERT INTO receipts VALUES(?1,?2,?3,?4,?5,?6)";
 const WRITERS: &str = "SELECT key,value FROM records WHERE namespace=?1";
@@ -155,7 +164,7 @@ fn delete_range(
 }
 /// Every statement above, plus BEGIN DEFERRED/IMMEDIATE, COMMIT and ROLLBACK, stays cached at once:
 /// rusqlite's default of 16 would evict and re-parse.
-const STATEMENTS: usize = 24;
+const STATEMENTS: usize = 32;
 /// Size the statement cache of a connection the store is about to serve from.
 fn adopt(c: Connection) -> Connection {
     c.set_prepared_statement_cache_capacity(STATEMENTS);
@@ -561,7 +570,10 @@ impl SqliteV4 {
                 decision,
             })
         };
-        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?.query_row([], |row| row.get(0)))?;
+        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
+        // import namespace R, which this store's migrate fills before admission. Receipts all count.
+        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?
+            .query_row([&control::IMPORT_NAMESPACE.0[..]], |row| row.get(0)))?;
         let fresh = empty && control::initialization(r, self.facts().dataset);
         if !fresh {
             // Both lookups run before either decode verdict applies, as when they were owned copies.
@@ -915,7 +927,7 @@ impl Backend for SqliteV4 {
             connection: Mutex::new(
                 Connection::open_in_memory().map_err(|_| "SQLite preparation unavailable")?,
             ),
-            horizons: Mutex::new(HashMap::new()),
+            horizons: Mutex::new(HashMap::default()),
             info: Mutex::new(BackendInfo {
                 dataset: DatasetId([0; 16]),
                 atomic_domain: [0; 16],

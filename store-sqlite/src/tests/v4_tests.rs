@@ -106,9 +106,7 @@ fn initialization(s: &SqliteV4) -> Candidate<Own> {
 }
 pub(super) fn bootstrap(s: &SqliteV4) {
     assert!(matches!(
-        s.commit_test(&prepared(initialization(s)))
-            .unwrap()
-            .decision,
+        s.commit_now(&prepared(initialization(s))).unwrap().decision,
         Decision::Applied(_)
     ));
 }
@@ -155,33 +153,32 @@ fn close_file(path: &std::path::Path) {
 }
 fn applied(s: &SqliteV4, c: Candidate<Own>) {
     assert!(matches!(
-        s.commit_test(&prepared(c)).unwrap().decision,
+        s.commit_now(&prepared(c)).unwrap().decision,
         Decision::Applied(_)
     ))
 }
 #[test]
-fn restart_preserves_identity_and_slot_row_replay() {
+fn restart_preserves_identity_receipt_and_original_result() {
     let (path, cfg) = file_settings();
     let s = opened(&cfg, &[], None).unwrap();
     let info = s.facts();
     assert_eq!(info.durability, Durability::Local);
     bootstrap(&s);
     let p = prepared(candidate(&s, 2, vec![put(b"key", b"secret")]));
-    let first = s.commit_test(&p).unwrap();
+    let first = s.commit_now(&p).unwrap();
     drop(s);
     let s = opened(&cfg, &[], None).unwrap();
     assert_eq!(s.facts(), info);
     assert_eq!(read_key(&s, b"key"), Some(b"secret".to_vec()));
-    let again = s.commit_test(&p).unwrap();
+    let again = s.commit_now(&p).unwrap();
     assert_eq!(again.observed_at, first.observed_at);
     let Decision::Applied(v) = again.decision else {
         panic!()
     };
-    // Results are never echoed: the host attempt rebuilds its own.
-    assert!(v.expose_own(&s.owner).is_empty());
+    assert_eq!(v.expose_own(&s.owner), b"result");
     let conflict = prepared(candidate(&s, 2, vec![put(b"key", b"other")]));
     assert!(matches!(
-        s.commit_test(&conflict).unwrap().decision,
+        s.commit_now(&conflict).unwrap().decision,
         Decision::OpIdConflict
     ));
     drop(s);
@@ -191,20 +188,20 @@ fn restart_preserves_identity_and_slot_row_replay() {
 fn uninitialized_and_nonempty_missing_root_never_grant_authority() {
     let s = store();
     assert!(matches!(
-        s.commit_test(&prepared(candidate(&s, 2, vec![put(b"a", b"b")])))
+        s.commit_now(&prepared(candidate(&s, 2, vec![put(b"a", b"b")])))
             .unwrap()
             .decision,
-        Decision::Fenced
+        Decision::ExpiredUnknown
     ));
     {
         let c = s.guard().unwrap();
         super::put(&c, NS, b"preexisting", b"x").unwrap();
     }
     assert!(matches!(
-        s.commit_test(&prepared(initialization(&s)))
+        s.commit_now(&prepared(initialization(&s)))
             .unwrap()
             .decision,
-        Decision::Fenced
+        Decision::ExpiredUnknown
     ));
     assert_eq!(read_key(&s, b"preexisting"), Some(b"x".to_vec()));
 }
@@ -227,8 +224,8 @@ fn exact_predicates_and_generations_prevent_races() {
     let pa = prepared(ca);
     let pb = prepared(cb);
     std::thread::scope(|scope| {
-        let one = scope.spawn(|| a.commit_test(&pa).unwrap());
-        let two = scope.spawn(|| b.commit_test(&pb).unwrap());
+        let one = scope.spawn(|| a.commit_now(&pa).unwrap());
+        let two = scope.spawn(|| b.commit_now(&pb).unwrap());
         let decisions = [one.join().unwrap().decision, two.join().unwrap().decision];
         assert_eq!(
             decisions
@@ -272,7 +269,7 @@ fn serialization_time_bounds_and_coherent_read() {
         before: Some(now),
     });
     assert!(matches!(
-        s.commit_test(&prepared(c)).unwrap().decision,
+        s.commit_now(&prepared(c)).unwrap().decision,
         Decision::TimeGuardFailed { .. }
     ));
     assert_eq!(read_key(&s, b"k"), None);
@@ -338,20 +335,12 @@ fn raw_order_range_exact_lengths_large_values_and_large_batch() {
     let c = s.guard().unwrap();
     assert_eq!(generation(&c, NS).unwrap(), 2);
 }
-/// Slot rows the store holds for `writer`, read natively.
-fn slot_rows(s: &SqliteV4, writer: [u8; 16]) -> usize {
-    let c = s.guard().unwrap();
-    let n: i64 = c
-        .query_row(
-            "SELECT count(*) FROM slots WHERE writer=?1",
-            [writer.as_slice()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    usize::try_from(n).unwrap()
-}
-/// Replace WRITER's control row by an exact-predicated, self-fenced transition.
-fn replace_writer(s: &SqliteV4, op: u128, epoch: u64, next: control::Writer) {
+#[test]
+fn closed_authority_replays_but_new_attempts_expire_and_malformed_fences_corrupt() {
+    let s = store();
+    bootstrap(&s);
+    let p = prepared(candidate(&s, 2, vec![put(b"k", b"v")]));
+    s.commit_now(&p).unwrap();
     let at = Address {
         namespace: control::NAMESPACE.0,
         key: control::writer_key(WRITER).to_vec(),
@@ -361,82 +350,49 @@ fn replace_writer(s: &SqliteV4, op: u128, epoch: u64, next: control::Writer) {
         super::get(&c, at.namespace, &at.key).unwrap().unwrap()
     };
     let mut c = candidate(
-        s,
-        op,
-        vec![Mutation::Put {
-            address: at.clone(),
-            value: Secret::held(next.encode().unwrap().to_vec()),
-        }],
-    );
-    c.id.execution_epoch = epoch;
-    c.predicates.push(Predicate {
-        address: at,
-        expected: ExpectedValue::Exact(previous),
-    });
-    applied(s, c);
-}
-#[test]
-fn partial_roll_keeps_rows_closure_deletes_them_and_late_copies_are_fenced() {
-    let s = store();
-    bootstrap(&s);
-    let p = prepared(candidate(&s, 2, vec![put(b"k", b"v")]));
-    applied(&s, candidate(&s, 2, vec![put(b"k", b"v")]));
-    assert_eq!(slot_rows(&s, WRITER), 1);
-    // A partial epoch roll keeps the row: the slot row precedes fences and replays.
-    replace_writer(
         &s,
         3,
-        1,
-        control::Writer {
-            retired_through: 1,
-            admitted_through: 2,
-        },
+        vec![Mutation::Put {
+            address: at.clone(),
+            value: Secret::held(
+                control::Writer {
+                    retired_through: 1,
+                    admitted_through: 1,
+                }
+                .encode()
+                .unwrap()
+                .to_vec(),
+            ),
+        }],
     );
-    assert_eq!(slot_rows(&s, WRITER), 1);
+    c.predicates.push(Predicate {
+        address: at.clone(),
+        expected: ExpectedValue::Exact(previous),
+    });
+    applied(&s, c);
     assert!(matches!(
-        s.commit_test(&p).unwrap().decision,
+        s.commit_now(&p).unwrap().decision,
         Decision::Applied(_)
     ));
-    // Closure (retired_through == admitted_through) deletes every row of the writer.
-    // Epoch 1 is retired now; the owner closes W under its admitted epoch 2.
-    replace_writer(
-        &s,
-        4,
-        2,
-        control::Writer {
-            retired_through: 2,
-            admitted_through: 2,
-        },
-    );
-    assert_eq!(slot_rows(&s, WRITER), 0);
     assert!(matches!(
-        s.commit_test(&p).unwrap().decision,
-        Decision::Fenced
-    ));
-    assert!(matches!(
-        s.commit_test(&prepared(candidate(&s, 5, vec![put(b"x", b"v")])))
+        s.commit_now(&prepared(candidate(&s, 4, vec![put(b"x", b"v")])))
             .unwrap()
             .decision,
-        Decision::Fenced
+        Decision::ExpiredUnknown
     ));
-    assert_eq!(read_key(&s, b"k"), Some(b"v".to_vec()));
-    assert_eq!(read_key(&s, b"x"), None);
-    assert_eq!(slot_rows(&s, WRITER), 0, "a FENCED send records nothing");
     {
         let c = s.guard().unwrap();
-        super::put(
-            &c,
-            control::NAMESPACE.0,
-            &control::writer_key(WRITER),
-            b"broken",
-        )
-        .unwrap();
+        super::put(&c, at.namespace, &at.key, b"broken").unwrap();
     }
     assert_eq!(
-        s.commit_test(&prepared(candidate(&s, 6, vec![put(b"x", b"v")])))
+        s.commit_now(&prepared(candidate(&s, 5, vec![put(b"x", b"v")])))
             .unwrap_err(),
         Failure::Corrupt
     );
+    assert!(matches!(
+        s.commit_now(&p).unwrap().decision,
+        Decision::Applied(_)
+    ));
 }
 #[test]
 fn forbidden_control_mutations_and_generation_overflow_are_atomic() {
@@ -450,7 +406,7 @@ fn forbidden_control_mutations_and_generation_overflow_are_atomic() {
             key: control::DATASET_KEY.to_vec(),
         })],
     );
-    assert_eq!(s.commit_test(&prepared(c)).unwrap_err(), Failure::Refused);
+    assert_eq!(s.commit_now(&prepared(c)).unwrap_err(), Failure::Refused);
     let c = candidate(
         &s,
         3,
@@ -462,7 +418,7 @@ fn forbidden_control_mutations_and_generation_overflow_are_atomic() {
             value: Secret::held(1u64.to_le_bytes().to_vec()),
         }],
     );
-    assert_eq!(s.commit_test(&prepared(c)).unwrap_err(), Failure::Refused);
+    assert_eq!(s.commit_now(&prepared(c)).unwrap_err(), Failure::Refused);
     {
         let c = s.guard().unwrap();
         super::put(
@@ -474,7 +430,7 @@ fn forbidden_control_mutations_and_generation_overflow_are_atomic() {
         .unwrap();
     }
     assert_eq!(
-        s.commit_test(&prepared(candidate(&s, 4, vec![put(b"k", b"v")])))
+        s.commit_now(&prepared(candidate(&s, 4, vec![put(b"k", b"v")])))
             .unwrap_err(),
         Failure::Refused
     );
@@ -487,6 +443,84 @@ fn legacy_unknown_partial_and_unmarked_databases_are_not_modified() {
         let before=std::fs::read(&path).unwrap();assert!(opened(&cfg,&[],None).is_err());
         assert_eq!(std::fs::read(&path).unwrap(),before);close_file(&path);
     }
+}
+
+#[test]
+fn receipt_gc_requires_durable_retirement_and_full_monotonic_horizon_after_restart() {
+    use busbar_contract::abi::sdk::store::v4::retirement::MIN_RETENTION;
+    let (path, cfg) = file_settings();
+    let s = opened(&cfg, &[], None).unwrap();
+    bootstrap(&s);
+    let p = prepared(candidate(&s, 2, vec![put(b"k", b"v")]));
+    s.commit_now(&p).unwrap();
+    let at = Address {
+        namespace: control::NAMESPACE.0,
+        key: control::writer_key(WRITER).to_vec(),
+    };
+    let previous = {
+        let c = s.guard().unwrap();
+        super::get(&c, at.namespace, &at.key).unwrap().unwrap()
+    };
+    let mut close = candidate(
+        &s,
+        3,
+        vec![Mutation::Put {
+            address: at.clone(),
+            value: Secret::held(
+                control::Writer {
+                    retired_through: 1,
+                    admitted_through: 1,
+                }
+                .encode()
+                .unwrap()
+                .to_vec(),
+            ),
+        }],
+    );
+    close.predicates.push(Predicate {
+        address: at,
+        expected: ExpectedValue::Exact(previous),
+    });
+    applied(&s, close);
+    let start = Instant::now();
+    s.horizons.lock().unwrap().clear();
+    {
+        let mut c = s.guard().unwrap();
+        s.collect_receipts(&mut c, start).unwrap();
+        s.collect_receipts(
+            &mut c,
+            start + MIN_RETENTION - std::time::Duration::from_nanos(1),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        s.commit_now(&p).unwrap().decision,
+        Decision::Applied(_)
+    ));
+    drop(s);
+    // Restart discards any old grace; even a large absolute wall time proves nothing.
+    let s = opened(&cfg, &[], None).unwrap();
+    let new_start = start + MIN_RETENTION;
+    {
+        let mut c = s.guard().unwrap();
+        s.collect_receipts(&mut c, new_start).unwrap();
+    }
+    assert!(matches!(
+        s.commit_now(&p).unwrap().decision,
+        Decision::Applied(_)
+    ));
+    {
+        let mut c = s.guard().unwrap();
+        s.collect_receipts(&mut c, new_start + MIN_RETENTION)
+            .unwrap();
+    }
+    assert!(matches!(
+        s.commit_now(&p).unwrap().decision,
+        Decision::ExpiredUnknown
+    ));
+    assert_eq!(read_key(&s, b"k"), Some(b"v".to_vec()));
+    drop(s);
+    close_file(&path);
 }
 
 #[test]
@@ -524,14 +558,14 @@ fn present_bad_root_is_corrupt_and_commit_failure_is_unknown_without_partial_eff
     bootstrap(&s);
     let p = prepared(candidate(&s, 2, vec![put(b"k", b"v")]));
     s.guard().unwrap().commit_hook(Some(|| true)).unwrap();
-    assert_eq!(s.commit_test(&p).unwrap_err(), Failure::Unknown);
+    assert_eq!(s.commit_now(&p).unwrap_err(), Failure::Unknown);
     s.guard()
         .unwrap()
         .commit_hook(None::<fn() -> bool>)
         .unwrap();
     assert_eq!(read_key(&s, b"k"), None);
     assert!(matches!(
-        s.commit_test(&p).unwrap().decision,
+        s.commit_now(&p).unwrap().decision,
         Decision::Applied(_)
     ));
     {
@@ -539,12 +573,12 @@ fn present_bad_root_is_corrupt_and_commit_failure_is_unknown_without_partial_eff
         super::put(&c, control::NAMESPACE.0, control::DATASET_KEY, b"bad root").unwrap();
     }
     assert_eq!(
-        s.commit_test(&prepared(candidate(&s, 3, vec![put(b"other", b"v")])))
+        s.commit_now(&prepared(candidate(&s, 3, vec![put(b"other", b"v")])))
             .unwrap_err(),
         Failure::Corrupt
     );
     assert!(matches!(
-        s.commit_test(&p).unwrap().decision,
+        s.commit_now(&p).unwrap().decision,
         Decision::Applied(_)
     ));
 }
@@ -633,6 +667,93 @@ fn import_records_do_not_block_initialize_and_survive_it() {
         Decision::ExpiredUnknown
     ));
 }
+
+/// WASTE-STORES W14 (test 7): a statement is compiled once per connection, not once per call.
+/// The authorizer fires only while SQLite compiles (or re-compiles) a statement, so it counts
+/// compiles. Installing it expires every prepared statement, so one warm round runs after it.
+#[test]
+fn warm_operations_compile_no_statements() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    let s = store();
+    bootstrap(&s);
+    let compiles = Arc::new(AtomicUsize::new(0));
+    {
+        let counter = Arc::clone(&compiles);
+        let mut c = s.guard().unwrap();
+        c.authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            rusqlite::hooks::Authorization::Allow
+        }))
+        .unwrap();
+    }
+    let round = |op: u128| {
+        let key = op.to_le_bytes();
+        let mut c = candidate(
+            &s,
+            op,
+            vec![
+                put(&key, b"v"),
+                Mutation::Delete(address(b"gone")),
+                Mutation::DeleteRange {
+                    namespace: NamespaceId(NS),
+                    prefix: b"range".to_vec(),
+                    exact_key_length: 6,
+                },
+            ],
+        );
+        c.predicates.push(Predicate {
+            address: address(&key),
+            expected: ExpectedValue::Absent,
+        });
+        applied(&s, c);
+        assert_eq!(read_key(&s, &key), Some(b"v".to_vec()));
+        // First page (SCAN_FROM), then a second page after a key (SCAN_AFTER).
+        let page = s.scan_now(&scan(&s)).unwrap();
+        s.scan_now(&Scan {
+            after: Some(key.to_vec()),
+            generation: Some(page.generation),
+            ..scan(&s)
+        })
+        .unwrap();
+        let c = s.guard().unwrap();
+        s.observation(&c).unwrap();
+    };
+    round(2);
+    compiles.store(0, Ordering::Relaxed);
+    for op in 3..103 {
+        round(op);
+    }
+    assert_eq!(
+        compiles.load(Ordering::Relaxed),
+        0,
+        "100 warm rounds (commit, read, two scan pages, clock) must compile no statement"
+    );
+}
+/// WASTE-STORES W14: both scan statements seek the primary key and return rows in key order
+/// without a sort, on the connection the store serves from.
+#[test]
+fn scans_search_the_primary_key_without_a_sort() {
+    let s = store();
+    bootstrap(&s);
+    let c = s.guard().unwrap();
+    for statement in [SCAN_FROM, SCAN_AFTER] {
+        let mut st = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap();
+        let detail: Vec<String> = st
+            .query_map(params![NS.as_slice(), b"k".as_slice()], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            detail,
+            ["SEARCH records USING PRIMARY KEY (namespace=? AND key>?)"],
+            "{statement}"
+        );
+    }
+}
+
 // The scan used to filter with `substr(key,1,len(prefix))=prefix AND (after IS NULL OR key>after)`.
 // It now seeks `key>=prefix` and stops at the first key outside the prefix. Pin every page shape
 // against the former SQL over boundary keys (empty, 0x00/0xFF runs, prefix itself, neighbours).
