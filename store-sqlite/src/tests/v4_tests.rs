@@ -616,3 +616,58 @@ fn settings_schema_matches_native_validation_without_opening() {
     assert!(SqliteV4::validate(b"").is_ok());
     assert!(SqliteV4::validate(br#"{"busy_timeout_ms":1e3}"#).is_err());
 }
+/// WASTE-STORES W14 (test 7): a statement is compiled once per connection, not once per call.
+/// The authorizer fires only while SQLite compiles (or re-compiles) a statement, so it counts
+/// compiles. Installing it expires every prepared statement, so one warm round runs after it.
+#[test]
+fn warm_operations_compile_no_statements() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    let s = store();
+    bootstrap(&s);
+    let compiles = Arc::new(AtomicUsize::new(0));
+    {
+        let counter = Arc::clone(&compiles);
+        let mut c = s.guard().unwrap();
+        c.authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            rusqlite::hooks::Authorization::Allow
+        }))
+        .unwrap();
+    }
+    let round = |op: u128| {
+        let key = op.to_le_bytes();
+        let mut c = candidate(
+            &s,
+            op,
+            vec![
+                put(&key, b"v"),
+                Mutation::Delete(address(b"gone")),
+                Mutation::DeleteRange {
+                    namespace: NamespaceId(NS),
+                    prefix: b"range".to_vec(),
+                    exact_key_length: 6,
+                },
+            ],
+        );
+        c.predicates.push(Predicate {
+            address: address(&key),
+            expected: ExpectedValue::Absent,
+        });
+        applied(&s, c);
+        assert_eq!(read_key(&s, &key), Some(b"v".to_vec()));
+        s.scan_now(&scan(&s)).unwrap();
+        let c = s.guard().unwrap();
+        s.observation(&c).unwrap();
+    };
+    round(2);
+    compiles.store(0, Ordering::Relaxed);
+    for op in 3..103 {
+        round(op);
+    }
+    assert_eq!(
+        compiles.load(Ordering::Relaxed),
+        0,
+        "100 warm rounds (commit, read, scan, clock) must compile no statement"
+    );
+}
