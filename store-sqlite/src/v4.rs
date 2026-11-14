@@ -46,7 +46,7 @@ fn protected(v: &[u8]) -> Result<Value, Failure> {
     let mut out = zeroize::Zeroizing::new(Vec::new());
     out.try_reserve_exact(v.len())
         .map_err(|_| Failure::Overloaded)?;
-    out.extend_from_slice(v);
+    busbar_contract::secure::append(&mut out, v);
     Ok(Secret::held(std::mem::take(&mut *out)))
 }
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
