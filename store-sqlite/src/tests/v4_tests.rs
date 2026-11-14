@@ -616,3 +616,54 @@ fn settings_schema_matches_native_validation_without_opening() {
     assert!(SqliteV4::validate(b"").is_ok());
     assert!(SqliteV4::validate(br#"{"busy_timeout_ms":1e3}"#).is_err());
 }
+/// FIRST-START-TAKEOVER §2.9 (b), T17's store half: records in MIGRATE-ON-BOOT's import namespace
+/// (written by this store's migrate with its own driver, before admission) do not make the dataset
+/// non-empty for Initialize, and survive it untouched; a record in any other namespace still does.
+#[test]
+fn import_records_do_not_block_initialize_and_survive_it() {
+    const IMPORT: [u8; 16] = *b"busbar.import.r0";
+    let s = store();
+    {
+        let c = s.guard().unwrap();
+        super::put(&c, IMPORT, b"summary", b"s").unwrap();
+        super::put(&c, IMPORT, b"row", b"r").unwrap();
+    }
+    assert!(matches!(
+        s.commit_now(&prepared(initialization(&s)))
+            .unwrap()
+            .decision,
+        Decision::Applied(_)
+    ));
+    for (key, value) in [(&b"summary"[..], &b"s"[..]), (b"row", b"r")] {
+        match s
+            .read_now(&Read {
+                dataset: s.facts().dataset,
+                addresses: vec![Address {
+                    namespace: IMPORT,
+                    key: key.to_vec(),
+                }],
+                time: None,
+            })
+            .unwrap()
+        {
+            ReadResult::Values { values, .. } => assert_eq!(
+                values[0].as_ref().map(|v| v.expose_own(&s.owner).clone()),
+                Some(value.to_vec())
+            ),
+            _ => panic!("the import record reads back"),
+        }
+    }
+
+    let other = store();
+    {
+        let c = other.guard().unwrap();
+        super::put(&c, *b"busbar.kit.other", b"row", b"r").unwrap();
+    }
+    assert!(matches!(
+        other
+            .commit_now(&prepared(initialization(&other)))
+            .unwrap()
+            .decision,
+        Decision::ExpiredUnknown
+    ));
+}
