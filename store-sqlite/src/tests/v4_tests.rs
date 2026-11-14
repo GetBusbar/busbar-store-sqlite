@@ -656,7 +656,14 @@ fn warm_operations_compile_no_statements() {
         });
         applied(&s, c);
         assert_eq!(read_key(&s, &key), Some(b"v".to_vec()));
-        s.scan_now(&scan(&s)).unwrap();
+        // First page (SCAN_FROM), then a second page after a key (SCAN_AFTER).
+        let page = s.scan_now(&scan(&s)).unwrap();
+        s.scan_now(&Scan {
+            after: Some(key.to_vec()),
+            generation: Some(page.generation),
+            ..scan(&s)
+        })
+        .unwrap();
         let c = s.guard().unwrap();
         s.observation(&c).unwrap();
     };
@@ -668,8 +675,31 @@ fn warm_operations_compile_no_statements() {
     assert_eq!(
         compiles.load(Ordering::Relaxed),
         0,
-        "100 warm rounds (commit, read, scan, clock) must compile no statement"
+        "100 warm rounds (commit, read, two scan pages, clock) must compile no statement"
     );
+}
+/// WASTE-STORES W14: both scan statements seek the primary key and return rows in key order
+/// without a sort, on the connection the store serves from.
+#[test]
+fn scans_search_the_primary_key_without_a_sort() {
+    let s = store();
+    bootstrap(&s);
+    let c = s.guard().unwrap();
+    for statement in [SCAN_FROM, SCAN_AFTER] {
+        let mut st = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap();
+        let detail: Vec<String> = st
+            .query_map(params![NS.as_slice(), b"k".as_slice()], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            detail,
+            ["SEARCH records USING PRIMARY KEY (namespace=? AND key>?)"],
+            "{statement}"
+        );
+    }
 }
 
 // The scan used to filter with `substr(key,1,len(prefix))=prefix AND (after IS NULL OR key>after)`.
