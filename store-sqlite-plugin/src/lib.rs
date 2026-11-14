@@ -15,12 +15,8 @@
 //! This crate is `deny`, not `forbid`: the export macro (`#[unsafe(no_mangle)]`) is the reviewed
 //! exemption (a `forbid` cannot be lifted for it). No other `unsafe` exists here.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub use busbar_store_sqlite::{door, MACRO_DOOR};
 
-/// The exported door: the macro's `#[no_mangle]` symbol is an exemption.
-#[allow(unsafe_code)]
-mod exported {
-    busbar_contract::export_door!(busbar_store_sqlite::door);
-}
+busbar_contract::export_door!(busbar_store_sqlite::door);
