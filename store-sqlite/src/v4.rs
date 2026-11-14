@@ -572,7 +572,7 @@ impl SqliteV4 {
                       decision: Decision<Own>|
          -> Result<Committed<Own>, Failure> {
             if slot.slot().is_some() {
-                record(&*tx, verdict)?;
+                record(&tx, verdict)?;
                 // A COMMIT error can be ambiguous. Never turn it into a false refusal.
                 tx.commit().map_err(|_| Failure::Unknown)?;
             }
@@ -696,7 +696,7 @@ impl SqliteV4 {
             put(&tx, control::GENERATION_NAMESPACE.0, &ns, &n.to_le_bytes())
                 .map_err(|_| Failure::Unknown)?
         }
-        record(&*tx, Verdict::Applied)?;
+        record(&tx, Verdict::Applied)?;
         for writer in closed {
             sql(tx
                 .prepare_cached(SLOTS_CLOSE)

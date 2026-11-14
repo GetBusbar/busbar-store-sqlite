@@ -783,7 +783,7 @@ impl Session {
         }
         self.coordination.as_ref().ok_or(Error::Refused)?.check()?;
         if self.authority.is_none() {
-            let mut token = zeroize::Zeroizing::new([0; 32]);
+            let mut token = busbar_contract::secure::SecureArray::<32>::default();
             getrandom::fill(&mut *token).map_err(|_| Error::Unavailable)?;
             self.authority = Some(busbar_contract::Secret::held(token.to_vec()));
         }
