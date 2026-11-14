@@ -192,7 +192,7 @@ struct Columns<'a, 'b> {
     unsigned: bool,
     decimal: bool,
     names: &'b [&'b str],
-    row: Row<'a>,
+    values: Vec<Cell<'a>>,
 }
 impl<'a, 'b> Columns<'a, 'b> {
     fn new(
@@ -214,17 +214,15 @@ impl<'a, 'b> Columns<'a, 'b> {
             unsigned,
             decimal: false,
             names,
-            row,
+            values: row.cells().collect(),
         })
     }
     fn cell(&self, name: &str) -> Cell<'a> {
-        // busbar:expect(bp::state_scan, reason = "boot: the few column names of an imported historical row are matched while a source database is imported at upgrade")
-        let at = self
+        self.values[self
             .names
             .iter()
             .position(|n| *n == name)
-            .expect("validated columns");
-        self.row.cells().nth(at).expect("validated columns")
+            .expect("validated columns")]
     }
     fn bytes(&self, name: &str) -> Result<&'a [u8], Error> {
         match self.cell(name) {
@@ -234,7 +232,7 @@ impl<'a, 'b> Columns<'a, 'b> {
     }
     fn text(&self, name: &str) -> Result<String, Error> {
         std::str::from_utf8(self.bytes(name)?)
-            .map(super::owned_text)
+            .map(str::to_owned)
             .map_err(|_| Error::Type)
     }
     fn optional_text(&self, name: &str) -> Result<Option<String>, Error> {
@@ -306,7 +304,7 @@ impl<'a, 'b> Columns<'a, 'b> {
         .into_iter()
         .zip(RESERVED_UNITS)
         {
-            values.insert(super::owned_text(unit), self.quantity(column)?);
+            values.insert(unit.to_owned(), self.quantity(column)?);
         }
         Ok(values)
     }
@@ -348,7 +346,7 @@ pub fn decode<'a>(
         };
         Columns::new(false, columns, row, expected)?;
         return Ok(HistoricalRow::Opaque {
-            table: super::owned_text(table),
+            table: table.to_owned(),
             original: row,
         });
     }
@@ -445,19 +443,11 @@ pub fn decode<'a>(
         } else {
             Some(serde_json::from_slice(c.bytes("allowed_pools")?).map_err(|_| Error::Invalid)?)
         };
-        // Each decoded pool name becomes its scope in a list sized once, without a collect.
-        let allowed_scopes = pools.map(|names| {
-            let mut scopes = Vec::with_capacity(names.len());
-            for name in names {
-                scopes.push(ScopeRef::pool(name));
-            }
-            scopes
-        });
         let mut key = VirtualKey {
             id: c.text("id")?,
             generation_hash: c.text("generation_hash")?,
             name: c.text("name")?,
-            allowed_scopes,
+            allowed_scopes: pools.map(|v| v.into_iter().map(ScopeRef::pool).collect()),
             enabled: c.boolean("enabled")?,
             created_at: c.timestamp("created_at")?,
             group,
@@ -661,10 +651,6 @@ fn exact_sqlite<'a>(
     };
     // Inspect field names only. Domain decoding below reads original bytes, so
     // large signed i128 mantissas never pass through JSON floating point values.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "boot: the historical ledger field names are inspected only while a source database is imported at upgrade"
-    )]
     let fields: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
     let object = fields.as_object().ok_or(Error::Invalid)?;
     let known: &[&str] = if metering {
@@ -711,10 +697,6 @@ fn exact_sqlite<'a>(
             .map_err(|_| Error::Invalid)?;
         Ok(HistoricalRow::Metering { bucket, row: value })
     } else {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "boot: the historical ledger model list is inspected only while a source database is imported at upgrade"
-        )]
         let models = object
             .get("models")
             .and_then(serde_json::Value::as_array)
