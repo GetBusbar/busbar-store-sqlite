@@ -31,9 +31,8 @@ getrandom = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
-# Native regression injects a commit failure to verify Unknown custody, and counts
-# statements per commit (trace_v2).
-rusqlite = { workspace = true, features = ["hooks", "trace"] }
+# Native regression injects a commit failure to verify Unknown custody.
+rusqlite = { workspace = true, features = ["hooks"] }
 
 # Safe handle metadata for native migration coordination; no Linux dependency.
 busbar-contract = { workspace = true, features = ["test-seal"] }
