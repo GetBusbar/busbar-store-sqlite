@@ -333,7 +333,7 @@ fn raw_order_range_exact_lengths_large_values_and_large_batch() {
     assert_eq!(read_key(&s, b"\xff\x01"), None);
     assert!(read_key(&s, b"\xff\0\0").is_some());
     let c = s.guard().unwrap();
-    assert_eq!(generation(&c, NS, &s.owner).unwrap(), 2);
+    assert_eq!(generation(&c, NS).unwrap(), 2);
 }
 #[test]
 fn closed_authority_replays_but_new_attempts_expire_and_malformed_fences_corrupt() {
@@ -670,4 +670,157 @@ fn warm_operations_compile_no_statements() {
         0,
         "100 warm rounds (commit, read, scan, clock) must compile no statement"
     );
+}
+
+// The scan used to filter with `substr(key,1,len(prefix))=prefix AND (after IS NULL OR key>after)`.
+// It now seeks `key>=prefix` and stops at the first key outside the prefix. Pin every page shape
+// against the former SQL over boundary keys (empty, 0x00/0xFF runs, prefix itself, neighbours).
+#[test]
+fn scan_seek_matches_former_substr_filter() {
+    let s = store();
+    bootstrap(&s);
+    let keys: Vec<&[u8]> = vec![
+        b"",
+        b"\0",
+        b"\0\0",
+        b"\0\xff",
+        b"a",
+        b"a\0",
+        b"ab",
+        b"abc",
+        b"abd",
+        b"ac",
+        b"b",
+        b"\xfe",
+        b"\xfe\xff",
+        b"\xff",
+        b"\xff\0",
+        b"\xff\xff",
+        b"\xff\xff\xff",
+    ];
+    {
+        let c = s.guard().unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            super::put(&c, NS, k, &[i as u8; 3]).unwrap();
+        }
+        // A neighbouring namespace must never leak into the scanned one.
+        super::put(&c, [10; 16], b"a", b"other").unwrap();
+        super::put(&c, [8; 16], b"\xff", b"other").unwrap();
+    }
+    let former = |prefix: &[u8], after: Option<&[u8]>| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let c = s.guard().unwrap();
+        let mut st = c
+            .prepare("SELECT key,value FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND (?4 IS NULL OR key>?4) ORDER BY key")
+            .unwrap();
+        st.query_map(
+            params![NS.as_slice(), prefix.len() as i64, prefix, after],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let mut prefixes: Vec<&[u8]> = keys.clone();
+    prefixes.extend([b"\0\x01".as_slice(), b"abz", b"\xff\xff\xff\xff", b"z"]);
+    let mut afters: Vec<Option<&[u8]>> = vec![None];
+    afters.extend(prefixes.iter().map(|k| Some(*k)));
+    for prefix in &prefixes {
+        for after in &afters {
+            let want = former(prefix, *after);
+            for max_items in 1..=want.len() + 1 {
+                let page = s
+                    .scan_now(&Scan {
+                        dataset: s.facts().dataset,
+                        namespace: NamespaceId(NS),
+                        prefix: prefix.to_vec(),
+                        after: after.map(<[u8]>::to_vec),
+                        generation: None,
+                        allow_change: true,
+                        max_items,
+                        max_bytes: 1 << 20,
+                    })
+                    .unwrap();
+                let got: Vec<_> = page
+                    .rows
+                    .iter()
+                    .map(|(a, v)| (a.key.clone(), v.expose_own(&s.owner).clone()))
+                    .collect();
+                let n = want.len().min(max_items);
+                assert_eq!(got, want[..n], "prefix {prefix:?} after {after:?}");
+                assert_eq!(
+                    page.next,
+                    (want.len() > max_items).then(|| want[n - 1].0.clone()),
+                    "prefix {prefix:?} after {after:?} max {max_items}"
+                );
+            }
+        }
+    }
+}
+// Range deletes add the bounds `[prefix, successor)` to the former `substr`/`length` filter. Pin the
+// deleted set against the former statement over boundary prefixes and lengths.
+#[test]
+fn bounded_range_delete_matches_former_filter() {
+    let s = store();
+    let keys: Vec<Vec<u8>> = [
+        &b""[..],
+        b"\0",
+        b"\0\0",
+        b"\0\xff",
+        b"a",
+        b"a\0",
+        b"a\xff",
+        b"a\xff\xff",
+        b"ab",
+        b"abc",
+        b"b",
+        b"b\0",
+        b"\xfe\xff",
+        b"\xff",
+        b"\xff\0",
+        b"\xff\xff",
+        b"\xff\xff\xff",
+    ]
+    .iter()
+    .map(|k| k.to_vec())
+    .chain(std::iter::once(vec![b'p'; 70]))
+    .chain(std::iter::once([vec![b'p'; 64], vec![0xff; 6]].concat()))
+    .chain(std::iter::once([vec![b'p'; 63], vec![b'q'; 7]].concat()))
+    .collect();
+    let mut prefixes = keys.clone();
+    prefixes.extend([
+        vec![b'p'; 64],
+        vec![b'p'; 65],
+        [vec![b'p'; 63], vec![0xff]].concat(),
+    ]);
+    let mut c = s.guard().unwrap();
+    for k in &keys {
+        super::put(&c, NS, k, b"v").unwrap();
+        super::put(&c, [10; 16], k, b"v").unwrap();
+    }
+    let remaining = |c: &Connection| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut st = c
+            .prepare("SELECT namespace,key FROM records ORDER BY namespace,key")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for prefix in &prefixes {
+        for length in 0..72i64 {
+            let tx = c.transaction().unwrap();
+            let n = tx
+                .execute(
+                    "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4",
+                    params![NS.as_slice(), prefix.len() as i64, prefix, length],
+                )
+                .unwrap();
+            let want = remaining(&tx);
+            tx.rollback().unwrap();
+            let tx = c.transaction().unwrap();
+            assert_eq!(super::delete_range(&tx, NS, prefix, length).unwrap(), n);
+            assert_eq!(remaining(&tx), want, "prefix {prefix:?} length {length}");
+            tx.rollback().unwrap();
+        }
+    }
 }
