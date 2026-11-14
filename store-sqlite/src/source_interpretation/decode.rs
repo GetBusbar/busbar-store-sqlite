@@ -445,11 +445,19 @@ pub fn decode<'a>(
         } else {
             Some(serde_json::from_slice(c.bytes("allowed_pools")?).map_err(|_| Error::Invalid)?)
         };
+        // Each decoded pool name becomes its scope in a list sized once, without a collect.
+        let allowed_scopes = pools.map(|names| {
+            let mut scopes = Vec::with_capacity(names.len());
+            for name in names {
+                scopes.push(ScopeRef::pool(name));
+            }
+            scopes
+        });
         let mut key = VirtualKey {
             id: c.text("id")?,
             generation_hash: c.text("generation_hash")?,
             name: c.text("name")?,
-            allowed_scopes: pools.map(|v| v.into_iter().map(ScopeRef::pool).collect()),
+            allowed_scopes,
             enabled: c.boolean("enabled")?,
             created_at: c.timestamp("created_at")?,
             group,
