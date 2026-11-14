@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native SQLite implementation of the primitive persistence contract.
-//! Each commit dedupes by one row per (writer, slot) inside its own IMMEDIATE
-//! transaction; nothing runs after COMMIT. Backend qualification remains configuration-specific.
+//! Receipt collection waits 24 monotonic hours after observing durable retirement;
+//! reopening resets that grace period. Backend qualification remains configuration-specific.
 use busbar_contract::abi::sdk::conn::Host;
-use busbar_contract::abi::sdk::store::v4::backend::{Backend, CommitSlot, Committed};
+use busbar_contract::abi::sdk::store::v4::backend::{Backend, Committed};
+use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
-use foldhash::HashMap;
 use rusqlite::{params, Connection, TransactionBehavior};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
+use std::time::Instant;
 
 busbar_contract::own_seal!(Own);
 busbar_contract::statement_extensions!(EXTENSIONS: [
@@ -26,12 +28,7 @@ busbar_contract::store_v4_door!(SqliteV4, "busbar-store-sqlite", env!("CARGO_PKG
 type Value = Secret<Vec<u8>, Own>;
 pub(crate) const DDL: &str = "CREATE TABLE meta(key TEXT PRIMARY KEY NOT NULL,value BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE records(namespace BLOB NOT NULL CHECK(typeof(namespace)='blob' AND length(namespace)=16),key BLOB NOT NULL CHECK(typeof(key)='blob'),value BLOB NOT NULL CHECK(typeof(value)='blob'),PRIMARY KEY(namespace,key)) WITHOUT ROWID;
-CREATE TABLE slots(writer BLOB, slot INTEGER, seq INTEGER, fp BLOB, verdict INTEGER, observed INTEGER, PRIMARY KEY(writer, slot)) WITHOUT ROWID;";
-use busbar_contract::abi::sdk::store::v4::slot::{SlotRow, Verdict};
-/// Physical format: records plus per-(writer, slot) rows. Receipt-era datasets are refused.
-pub(crate) use busbar_contract::abi::sdk::store::v4::slot::{
-    PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION,
-};
+CREATE TABLE receipts(writer BLOB NOT NULL CHECK(typeof(writer)='blob' AND length(writer)=16),operation BLOB NOT NULL CHECK(typeof(operation)='blob' AND length(operation)=16),fingerprint BLOB NOT NULL CHECK(typeof(fingerprint)='blob' AND length(fingerprint)=32),execution_epoch BLOB NOT NULL CHECK(typeof(execution_epoch)='blob' AND length(execution_epoch)=8),observed BLOB NOT NULL CHECK(typeof(observed)='blob' AND length(observed)=8),result BLOB NOT NULL CHECK(typeof(result)='blob'),PRIMARY KEY(writer,operation)) WITHOUT ROWID;";
 struct SqliteV4 {
     owner: Own,
     budget: usize,
@@ -40,6 +37,7 @@ struct SqliteV4 {
     settings: Vec<u8>,
     native: Mutex<crate::legacy::native::Session>,
     connection: Mutex<Connection>,
+    horizons: Mutex<HashMap<[u8; 16], Horizon>>,
 }
 fn sql<T>(r: rusqlite::Result<T>) -> Result<T, Failure> {
     r.map_err(|_| Failure::Unavailable)
@@ -48,7 +46,7 @@ fn protected(v: &[u8]) -> Result<Value, Failure> {
     let mut out = zeroize::Zeroizing::new(Vec::new());
     out.try_reserve_exact(v.len())
         .map_err(|_| Failure::Overloaded)?;
-    busbar_contract::secure::append(&mut out, v);
+    out.extend_from_slice(v);
     Ok(Secret::held(std::mem::take(&mut *out)))
 }
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
@@ -92,20 +90,11 @@ fn successor<'a>(prefix: &[u8], out: &'a mut [u8; 64]) -> Option<&'a [u8]> {
 // primary key and stops at its first key outside the prefix, instead of filtering the namespace from
 // its start (which made deep pages and narrow prefixes O(namespace)). One lower bound per seek:
 // for `after >= prefix`, `key>after` implies `key>=prefix`; otherwise `key>=prefix` implies `key>after`.
-// `namespace=+?1`, not `namespace=?1` (WASTE-STORES W14 r5): on an ORDER BY query, SQLite's
-// whereLoopOutputAdjust probes every unused `col=?` term for a constant truth value, which reads
-// the bound value and so sets the statement's expmask (sqlite3VdbeReprepareOnBind). rusqlite clears
-// bindings each time a statement goes back to its cache, and clearing them expires an expmask'd
-// statement, so the scan recompiled on every call. Unary + keeps the bound value out of planning;
-// a parameter has no affinity or collation for it to change, so the results and the primary-key
-// seek are the same.
-const SCAN_FROM: &str =
-    "SELECT key,value FROM records WHERE namespace=+?1 AND key>=?2 ORDER BY key";
-const SCAN_AFTER: &str =
-    "SELECT key,value FROM records WHERE namespace=+?1 AND key>?2 ORDER BY key";
+const SCAN_FROM: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>=?2 ORDER BY key";
+const SCAN_AFTER: &str = "SELECT key,value FROM records WHERE namespace=?1 AND key>?2 ORDER BY key";
 const OBSERVE: &str = "SELECT unixepoch(),value FROM meta WHERE key='dataset'";
 const EMPTY: &str =
-    "SELECT NOT EXISTS(SELECT 1 FROM records WHERE namespace <> ?1) AND NOT EXISTS(SELECT 1 FROM receipts)";
+    "SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM receipts)";
 const RECEIPT: &str = "SELECT fingerprint,observed,result,execution_epoch FROM receipts WHERE writer=?1 AND operation=?2";
 const RECEIPT_INSERT: &str = "INSERT INTO receipts VALUES(?1,?2,?3,?4,?5,?6)";
 const WRITERS: &str = "SELECT key,value FROM records WHERE namespace=?1";
@@ -166,7 +155,7 @@ fn delete_range(
 }
 /// Every statement above, plus BEGIN DEFERRED/IMMEDIATE, COMMIT and ROLLBACK, stays cached at once:
 /// rusqlite's default of 16 would evict and re-parse.
-const STATEMENTS: usize = 32;
+const STATEMENTS: usize = 24;
 /// Size the statement cache of a connection the store is about to serve from.
 fn adopt(c: Connection) -> Connection {
     c.set_prepared_statement_cache_capacity(STATEMENTS);
@@ -240,7 +229,7 @@ impl SqliteV4 {
                 dataset: DatasetId(upgrade.target),
                 atomic_domain: upgrade.atomic_domain,
                 clock_authority: upgrade.clock_authority,
-                physical_version: PHYSICAL_VERSION,
+                physical_version: 1,
                 durability: Durability::Local,
             };
             self.enabled.store(true, Ordering::Release);
@@ -310,7 +299,7 @@ impl SqliteV4 {
                         dataset: DatasetId(upgrade.target),
                         atomic_domain: upgrade.atomic_domain,
                         clock_authority: upgrade.clock_authority,
-                        physical_version: PHYSICAL_VERSION,
+                        physical_version: 1,
                         durability: Durability::Local,
                     };
                     self.enabled.store(true, Ordering::Release);
@@ -524,41 +513,7 @@ impl SqliteV4 {
             next,
         })
     }
-    /// The (writer, slot) row. A missing row is seq 0.
-    fn slot_row(c: &Connection, writer: [u8; 16], slot: u32) -> Result<Option<SlotRow>, Failure> {
-        let mut statement = sql(
-            c.prepare("SELECT seq,fp,verdict,observed FROM slots WHERE writer=?1 AND slot=?2")
-        )?;
-        let mut rows = sql(statement.query(params![writer.as_slice(), i64::from(slot)]))?;
-        let Some(row) = sql(rows.next())? else {
-            return Ok(None);
-        };
-        let seq: i64 = row.get(0).map_err(|_| Failure::Corrupt)?;
-        let fp: [u8; 32] = row
-            .get_ref(1)
-            .map_err(|_| Failure::Corrupt)?
-            .as_blob()
-            .map_err(|_| Failure::Corrupt)?
-            .try_into()
-            .map_err(|_| Failure::Corrupt)?;
-        let verdict: i64 = row.get(2).map_err(|_| Failure::Corrupt)?;
-        let verdict = Verdict::from_u8(u8::try_from(verdict).map_err(|_| Failure::Corrupt)?)?;
-        let observed: i64 = row.get(3).map_err(|_| Failure::Corrupt)?;
-        // u64 values are stored bit-for-bit in SQLite's signed INTEGER.
-        Ok(Some(SlotRow {
-            seq: seq as u64,
-            fp,
-            verdict,
-            observed: observed as u64,
-        }))
-    }
-    /// One atomic IMMEDIATE transaction (STORE-TRANSACTIONS §2.5): the slot row, the
-    /// fence, the guard and predicates, the effects and the recorded verdict.
-    fn commit_now(
-        &self,
-        p: &PreparedCandidate<Own>,
-        slot: CommitSlot,
-    ) -> Result<Committed<Own>, Failure> {
+    fn commit_now(&self, p: &PreparedCandidate<Own>) -> Result<Committed<Own>, Failure> {
         let r = p.candidate();
         let mut c = self.guard()?;
         let tx = sql(Tx::begin(&mut c, IMMEDIATE))?;
@@ -580,7 +535,23 @@ impl SqliteV4 {
                 if epoch == 0 {
                     return Err(Failure::Corrupt);
                 }
+                Some((fp == p.fingerprint(), time, protected(blob(2)?)?))
+            } else {
+                None
             }
+        };
+        if let Some((same, time, result)) = prior {
+            return Ok(Committed {
+                observed_at: ClockObservation {
+                    authority: self.facts().clock_authority,
+                    unix_seconds: time,
+                },
+                decision: if same {
+                    Decision::Applied(result)
+                } else {
+                    Decision::OpIdConflict
+                },
+            });
         }
         self.dataset(r.id.dataset)?;
         let observed_at = self.observation(&tx)?;
@@ -590,10 +561,7 @@ impl SqliteV4 {
                 decision,
             })
         };
-        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
-        // import namespace R, which this store's migrate fills before admission. Receipts all count.
-        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?
-            .query_row([&control::IMPORT_NAMESPACE.0[..]], |row| row.get(0)))?;
+        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?.query_row([], |row| row.get(0)))?;
         let fresh = empty && control::initialization(r, self.facts().dataset);
         if !fresh {
             // Both lookups run before either decode verdict applies, as when they were owned copies.
@@ -615,47 +583,11 @@ impl SqliteV4 {
             if !root.is_some_and(|v| v.writer_epoch == r.id.writer_epoch)
                 || !writer.is_some_and(|v| v.admits(r.id.execution_epoch))
             {
-                // Step 4: not admitted; a missing root or writer row included. Nothing is written.
-                return answer(Decision::Fenced);
+                return answer(Decision::ExpiredUnknown);
             }
         }
-        // Step 6 records every evaluated verdict, conflicts included, in this transaction.
-        let record = |tx: &Connection, verdict: Verdict| -> Result<(), Failure> {
-            if let Some(index) = slot.slot() {
-                sql(tx.execute(
-                    "INSERT INTO slots VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(writer,slot) DO UPDATE SET seq=excluded.seq, fp=excluded.fp, verdict=excluded.verdict, observed=excluded.observed",
-                    params![
-                        r.id.writer.as_slice(),
-                        i64::from(index),
-                        slot.seq() as i64,
-                        p.fingerprint().as_slice(),
-                        verdict.to_u8(),
-                        observed_at.unix_seconds as i64
-                    ],
-                ))
-                .map_err(|_| Failure::Unknown)?;
-            }
-            Ok(())
-        };
-        // A recorded no-effect verdict commits only its slot row; a self-fenced one writes nothing.
-        let settle = |tx: rusqlite::Transaction<'_>,
-                      verdict: Verdict,
-                      decision: Decision<Own>|
-         -> Result<Committed<Own>, Failure> {
-            if slot.slot().is_some() {
-                record(&*tx, verdict)?;
-                // A COMMIT error can be ambiguous. Never turn it into a false refusal.
-                tx.commit().map_err(|_| Failure::Unknown)?;
-            }
-            answer(decision)
-        };
-        // Step 5: time guard, then predicates.
         if r.time.is_some_and(|t| !t.permits(observed_at.unix_seconds)) {
-            return settle(
-                tx,
-                Verdict::TimeGuard,
-                Decision::TimeGuardFailed { observed_at },
-            );
+            return answer(Decision::TimeGuardFailed { observed_at });
         }
         for pred in &r.predicates {
             // The same constant-time comparison `Secret`'s `PartialEq` makes, on the borrowed row.
@@ -669,7 +601,7 @@ impl SqliteV4 {
                 })
             })?;
             if !matches {
-                return settle(tx, Verdict::Conflict, Decision::ConditionConflict);
+                return answer(Decision::ConditionConflict);
             }
         }
         let mut namespaces = reserve(r.mutations.len())?;
@@ -718,23 +650,7 @@ impl SqliteV4 {
                     .ok_or(Failure::Refused)?,
             ))
         }
-        // Step 7: a Put of a closed control Writer row deletes every slot row of that writer.
-        let mut closed = reserve(0)?;
-        for m in &r.mutations {
-            if let Mutation::Put { address, value } = m {
-                if address.namespace != control::NAMESPACE.0 {
-                    continue;
-                }
-                if let Some(control::Key::Writer(writer)) = control::Key::decode(&address.key) {
-                    if control::Writer::decode(value.expose_own(&self.owner))
-                        .is_some_and(|w| w.retired_through == w.admitted_through)
-                    {
-                        closed.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-                        closed.push(writer);
-                    }
-                }
-            }
-        }
+        let returned = protected(r.result.expose_own(&self.owner))?;
         for m in &r.mutations {
             match m {
                 Mutation::Put { address, value } => put(
@@ -780,7 +696,9 @@ impl SqliteV4 {
         .map_err(|_| Failure::Unknown)?;
         // A COMMIT error can be ambiguous. Never turn it into a false refusal.
         tx.commit().map_err(|_| Failure::Unknown)?;
-        answer(Decision::Applied(Secret::held(Vec::new())))
+        // Maintenance cannot erase the definitive successful business receipt.
+        let _ = self.collect_receipts(&mut c, Instant::now());
+        answer(Decision::Applied(returned))
     }
 }
 fn settings(input: &[u8]) -> Result<(crate::settings::Settings, usize), String> {
@@ -861,7 +779,7 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
             ("dataset", ids[0].as_slice()),
             ("atomic_domain", ids[1].as_slice()),
             ("clock_authority", ids[2].as_slice()),
-            ("physical_format", &PHYSICAL_VERSION.to_le_bytes()),
+            ("physical_format", &1u32.to_le_bytes()),
         ] {
             tx.execute("INSERT INTO meta VALUES(?1,?2)", params![key, v])
                 .map_err(|e| e.to_string())?;
@@ -893,7 +811,7 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
                 |r| r.get(0),
             )
             .map_err(|_| "missing physical format")?;
-        if format != PHYSICAL_VERSION.to_le_bytes() {
+        if format != 1u32.to_le_bytes() {
             return Err("unknown physical format".into());
         }
         ids
@@ -939,7 +857,7 @@ fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInf
             dataset: DatasetId(ids[0]),
             atomic_domain: ids[1],
             clock_authority: ids[2],
-            physical_version: PHYSICAL_VERSION,
+            physical_version: 1,
             durability: if memory {
                 Durability::Ephemeral
             } else {
@@ -973,12 +891,7 @@ impl Backend for SqliteV4 {
             settings.busy_timeout_ms as u64,
             64 * 1024 * 1024,
         )
-        .map_err(|e| match e {
-            crate::legacy::native::Error::ReceiptEra => {
-                format!("SQLite preparation refused: {RECEIPT_ERA_REFUSAL}")
-            }
-            e => format!("SQLite preparation refused ({e:?})"),
-        })?;
+        .map_err(|e| format!("SQLite preparation refused ({e:?})"))?;
         Ok(Self {
             owner: Own::here(),
             budget,
@@ -1002,11 +915,12 @@ impl Backend for SqliteV4 {
             connection: Mutex::new(
                 Connection::open_in_memory().map_err(|_| "SQLite preparation unavailable")?,
             ),
+            horizons: Mutex::new(HashMap::new()),
             info: Mutex::new(BackendInfo {
                 dataset: DatasetId([0; 16]),
                 atomic_domain: [0; 16],
                 clock_authority: [0; 16],
-                physical_version: PHYSICAL_VERSION,
+                physical_version: 1,
                 durability: Durability::Ephemeral,
             }),
         })
@@ -1042,9 +956,8 @@ impl Backend for SqliteV4 {
         &self,
         _: &mut Op<'_>,
         r: &PreparedCandidate<Own>,
-        slot: CommitSlot,
     ) -> Step<Result<Committed<Own>, Failure>> {
-        Step::Ready(self.commit_now(r, slot))
+        Step::Ready(self.commit_now(r))
     }
     fn clock(&self, _: &mut Op<'_>, d: DatasetId) -> Step<Result<ClockObservation, Failure>> {
         Step::Ready(self.dataset(d).and_then(|()| {
