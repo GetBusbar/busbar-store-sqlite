@@ -516,11 +516,8 @@ impl SqliteV4 {
                 decision,
             })
         };
-        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
-        // import namespace R, which this store's migrate fills before admission. Receipts all count.
-        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?
-            .query_row([&control::IMPORT_NAMESPACE.0[..]], |row| row.get(0)))?;
-        let fresh = empty && control::initialization(r, self.facts().dataset);
+        let empty: bool = sql(sql(tx.prepare_cached(EMPTY))?.query_row([], |row| row.get(0)))?;
+        let fresh = empty && control::initialization(p, self.facts().dataset);
         if !fresh {
             // Both lookups run before either decode verdict applies, as when they were owned copies.
             let root = with_value(&tx, control::NAMESPACE.0, control::DATASET_KEY, |v| {
