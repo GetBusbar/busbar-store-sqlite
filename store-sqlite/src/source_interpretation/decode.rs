@@ -459,6 +459,11 @@ pub fn decode<'a>(
             binding_mode: None,
             minted_by: None,
             idp_provider: None,
+            // No historical key row records a rotation count or time, so a source key carries none
+            // (ADM-04's "never rotated"). The importer, not the reader, stamps the origin.
+            rotated_at: None,
+            rotation_count: 0,
+            migrated_from: None,
         };
         if dev {
             key.idp_subject = c.optional_text("idp_subject")?;
@@ -814,6 +819,51 @@ mod tests {
                     _ => panic!("logical fact"),
                 }
             }
+        }
+    }
+    /// ADM-04: a 1.5.5 key row records no rotation count or time, so a published key reads back
+    /// with none (count 0, no time). The reader names no origin; the importer stamps the release.
+    #[test]
+    fn published_keys_read_back_never_rotated_and_unstamped() {
+        let data: serde_json::Value =
+            serde_json::from_slice(include_bytes!("fixtures/sqlite-1.5.5-rows.json")).unwrap();
+        let owner = Owner::here();
+        let table = Table {
+            name: "keys".into(),
+            columns: KEYS.iter().map(|v| (*v).to_owned()).collect(),
+            native_layout: vec![1],
+        };
+        let keys = data["keys"].as_array().unwrap();
+        assert!(!keys.is_empty(), "the published fixture holds keys");
+        for (index, original) in keys.iter().enumerate() {
+            let cells = KEYS
+                .iter()
+                .map(|column| match &original[*column] {
+                    serde_json::Value::Null => Cell::Null,
+                    serde_json::Value::String(value) => Cell::Text(value.as_bytes()),
+                    serde_json::Value::Number(value) => Cell::Integer(value.as_i64().unwrap()),
+                    _ => panic!("recorded native type"),
+                })
+                .collect::<Vec<_>>();
+            let row = SourceRow {
+                table: 0,
+                native_key: Secret::held(index.to_le_bytes().to_vec()),
+                value: legacy_row::encode::<Owner>(&cells, 65536).unwrap(),
+            };
+            let chunk = super::super::interpret(6, &table, &row, 1024 * 1024, &owner).unwrap();
+            let HistoricalFact::Key { value, .. } = &chunk.facts[0] else {
+                panic!("a key row is a key fact")
+            };
+            assert_eq!(
+                (
+                    value.rotation_count,
+                    value.rotated_at,
+                    value.migrated_from.as_deref()
+                ),
+                (0, None, None),
+                "key {}",
+                value.id
+            );
         }
     }
     #[test]

@@ -21,6 +21,7 @@ busbar_contract::store_v4_door!(SqliteV4, "busbar-store-sqlite", env!("CARGO_PKG
     extensions: EXTENSIONS,
     settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("settings.schema.json")),
     migrate: busbar_contract::abi::sdk::migrate::Migrator<crate::settings::SettingsMigration>,
+    former_names: &["busbar-store-sqlite-plugin"],
 );
 type Value = Secret<Vec<u8>, Own>;
 pub(crate) const DDL: &str = "CREATE TABLE meta(key TEXT PRIMARY KEY NOT NULL,value BLOB NOT NULL) WITHOUT ROWID;
