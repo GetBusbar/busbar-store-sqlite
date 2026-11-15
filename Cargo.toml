@@ -53,9 +53,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "4bc1407507be84a986a9c4d2bd91c6060a27ce7c" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "4bc1407507be84a986a9c4d2bd91c6060a27ce7c" }
-busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "4bc1407507be84a986a9c4d2bd91c6060a27ce7c" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "772b8ff39b22e21b37108cdc47579f281e493654" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "772b8ff39b22e21b37108cdc47579f281e493654" }
+busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "772b8ff39b22e21b37108cdc47579f281e493654" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
