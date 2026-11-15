@@ -23,16 +23,25 @@ busbar-store-sqlite = { path = "../store-sqlite" }
 busbar-contract = { workspace = true }
 
 [dev-dependencies]
-# The native conformance tests load the built cdylib and the linked door over the REAL loader (the
-# one dispatcher, the primitive Store table) — dev-only, never in the shipped artifact. Same pinned rev as
-# the logic crate's busbar-contract, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
+# THE ONE TEST FACADE (SDK-SAFE-TEST-HOST): conformance.rs, no_retention.rs and settings_schema.rs load
+# the linked door and the built cdylib and drive the store through `busbar_plugin_test` (`Host`,
+# `Image`, `rendering_of`); tests/abi_scan.rs runs R131 over the repository. Never in the artifact.
+busbar-plugin-test = { workspace = true }
+# `test_caller_binding` (behind the contract's dev-only `test-seal`) for `Host::new`, which the
+# repository enables itself (busbar-plugin-test src/host_target/mod.rs).
+busbar-contract = { workspace = true, features = ["test-seal"] }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 # Dev-only: native persistence calls are asynchronous.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
-busbar-contract = { workspace = true, features = ["test-seal"] }
-# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
+# LEFT OUT of the facade port until the SDK row each needs exists (STH-P); delete these rows when the
+# last of them is ported:
+# - busbar-plugin-loader: conformance.rs `linked_and_dropped_bootstrap_freeze_legacy_without_ordinary_open`
+#   (`store_v4::LoadedPrepared`), former_names.rs (`boot::{select, Candidate, Uses}`),
+#   settings_migration.rs (`dispatch::{load::raw, migrate}`), reference_db_path.rs (the loaded plugin's
+#   `secret_refs`/`reference_fields`/`name`) and kernel_startup_kit.rs.
+# - busbar-kernel and async-trait: kernel_startup_kit.rs (the kernel's `store_kit` Startup conformance).
+busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 busbar-kernel = { workspace = true, features = ["test-support"] }
 async-trait = { workspace = true }
 
