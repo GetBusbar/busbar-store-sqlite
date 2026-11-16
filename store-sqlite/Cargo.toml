@@ -5,7 +5,7 @@ version = "1.6.0"
 publish.workspace = true   # a first-party plugin crate; shipped linked into busbar or as a signed tarball
 edition.workspace = true
 rust-version.workspace = true
-description = "The SQLite backend for busbar's durable governance store: implements the primitive persistence contract on rusqlite (bundled)."
+description = "The SQLite backend for busbar's durable governance store on the MIN-3 SDK: neutral read, scan and commit primitives on rusqlite (bundled)."
 license.workspace = true
 repository.workspace = true
 
@@ -13,31 +13,24 @@ repository.workspace = true
 workspace = true
 
 [lib]
-# Native primitive persistence door; the sibling cdylib exports the same implementation.
+# rlib only: the logic and `PLUGIN`. A build that LINKS this crate registers `&PLUGIN` as its row (no symbol is
+# exported from here); the dropped-in cdylib is `busbar-store-sqlite-plugin` (same repo), which exports the same
+# header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else; third-party
+# crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-# The ONE busbar crate a plugin names (#40: contract only; DECISIONS #84 merged the plugin SDK into it
-# as `busbar_contract::abi::sdk`). Pinned by git rev to the busbar commit in `.busbar-ref`; a busbar
-# build that links this crate `[patch]`es the busbar git source to its own tree, so ONE copy of the
-# contract links.
-busbar-contract = { workspace = true }
-foldhash = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 # `bundled` compiles SQLite from source so the plugin has no system libsqlite3 dependency at all.
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
-getrandom = { workspace = true }
+# Stored values read out of a scan page are wiped when they are dropped.
+zeroize = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
-# Native regression injects a commit failure to verify Unknown custody, and counts
-# statements per commit (trace_v2).
+# The safe test host (rule 1b: the only busbar dev-dependency).
+busbar-plugin-test = { workspace = true }
+# Native regression injects a commit failure and counts statements per commit (trace_v2).
 rusqlite = { workspace = true, features = ["hooks", "trace"] }
-
-# Safe handle metadata for native migration coordination; no Linux dependency.
-busbar-contract = { workspace = true, features = ["test-seal"] }
-[target.'cfg(windows)'.dependencies]
-winapi-util = "=0.1.11"
-
-[package.metadata.busbar.test-contexts]
-sqlite_application = [{ path = "tests/application/credential_flush_response_actual.rs", module = "admin_application_credential_flush_response_actual" }, { path = "tests/application/external_accepted_events.rs", module = "kernel_application_external_accepted_events" }, { path = "tests/application/misc_boot.rs", module = "misc_boot" }]

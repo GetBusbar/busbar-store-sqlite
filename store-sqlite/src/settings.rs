@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SQLite connection settings; validation never opens a database.
 
+use busbar_plugin_abi::fail::{refused, Fail};
+
 /// The operator's settings, parsed and nothing more: validation runs this alone, before any database is opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// The database file (or an in-memory spelling).
     pub db_path: String,
-    /// SQLite's busy timeout, in ms; never negative, at most `i32::MAX`.
+    /// SQLite's busy timeout, in ms; never negative, at most [`MAX_BUSY_MS`].
     pub busy_timeout_ms: i64,
 }
 
@@ -75,10 +77,9 @@ impl Settings {
                         "{BAD}: `busy_timeout_ms` must not be negative, got {ms}"
                     ));
                 }
-                if ms > i64::from(i32::MAX) {
+                if u64::try_from(ms).unwrap_or(0) > MAX_BUSY_MS {
                     return Err(format!(
-                        "{BAD}: `busy_timeout_ms` must be at most 2147483647 (SQLite's busy_timeout is a \
-                         32-bit millisecond count; a larger value silently disables it), got {ms}"
+                        "{BAD}: `busy_timeout_ms` must be at most {MAX_BUSY_MS}, got {ms}"
                     ));
                 }
                 ms
@@ -115,24 +116,103 @@ fn json_type(v: &serde_json::Value) -> &'static str {
     }
 }
 
-/// One-shot settings conversion runs before secret resolution, without opening a store.
-pub(crate) struct SettingsMigration;
+/// The largest busy timeout this store honors, in ms (IF §10.6: a blocking entry sits inside its 60 s ceiling).
+/// 1.5.x accepted up to 2^31 ms; `settle` clamps an older bag to this and says so.
+pub(crate) const MAX_BUSY_MS: u64 = 30_000;
 
-impl busbar_contract::abi::sdk::migrate::Migrate for SettingsMigration {
-    type Kind = busbar_contract::plugin::markers::StoreKind;
-    fn migrate(
-        mut settings: serde_json::Value,
-        _from: &str,
-    ) -> busbar_contract::abi::sdk::migrate::Migrated {
-        let removed = settings
-            .as_object_mut()
-            .is_some_and(|object| object.remove("license_key").is_some());
-        let mut migrated = busbar_contract::abi::sdk::migrate::Migrated::unchanged(settings);
-        if removed {
-            migrated
-                .report
-                .push("Removed obsolete license_key; SQLite does not use this setting.".into());
-        }
-        migrated
+/// What `open` learned from the bag.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pub(crate) settings: Settings,
+    /// The most request bytes one entry accepts; `usize::MAX` = host admission only.
+    pub(crate) budget: usize,
+    /// The canonical bag, when the bag held anything the store converts or drops; `None` = it was canonical.
+    pub(crate) canonical: Option<Vec<u8>>,
+    /// One line per conversion (the key's name, never a value).
+    pub(crate) lines: Vec<String>,
+}
+
+fn config(text: String) -> Fail {
+    Fail::refused_because(refused::R_CONFIG, text)
+}
+
+/// THE SETTINGS BAG RULE (round 31: `open` and `check` convert, on every load path). From 1.5.5 the bag keeps what
+/// store-sqlite v1.0.6 read: `db_path`, and `busy_timeout_ms` when its typed reading is a whole number (clamped to
+/// [`MAX_BUSY_MS`], with a line); 1.6 adds `input_budget_bytes`. Every other key is dropped with one line naming it.
+/// A canonical bag answers `canonical: None`, so a second `open` of the returned CONFIG is a fixed point.
+///
+/// # Errors
+/// REFUSED R_CONFIG: malformed JSON, a bag that is not an object, or a kept setting that is not valid.
+pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
+    let defaults = |text: &str| -> Result<Settled, Fail> {
+        Ok(Settled {
+            settings: Settings::parse(text).map_err(config)?,
+            budget: usize::MAX,
+            canonical: None,
+            lines: Vec::new(),
+        })
+    };
+    if bytes.trim_ascii().is_empty() {
+        return defaults("{}");
     }
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| config(format!("invalid sqlite plugin config: {e}")))?;
+    let bag = match value {
+        serde_json::Value::Null => return defaults("{}"),
+        serde_json::Value::Object(bag) => bag,
+        other => {
+            return Err(config(format!(
+                "invalid sqlite plugin config: expected a JSON object, got {}",
+                json_type(&other)
+            )))
+        }
+    };
+    let (mut kept, mut lines) = (serde_json::Map::new(), Vec::new());
+    for (key, value) in bag {
+        let (keep, line) = match (key.as_str(), value.as_u64()) {
+            ("db_path", _) => (Some(value), None),
+            ("input_budget_bytes", _) => (Some(value), None),
+            ("busy_timeout_ms", Some(0..=MAX_BUSY_MS)) => (Some(value), None),
+            ("busy_timeout_ms", Some(_)) => (
+                Some(MAX_BUSY_MS.into()),
+                Some(format!("Set busy_timeout_ms to {MAX_BUSY_MS}, the largest busy timeout this store honors.")),
+            ),
+            ("busy_timeout_ms", None) if value.is_null() => (Some(value), None),
+            ("busy_timeout_ms", None) => (
+                None,
+                Some("Removed busy_timeout_ms: busbar 1.5.5 did not read it as a whole number of milliseconds and used its default.".into()),
+            ),
+            ("license_key", _) => (None, Some("Removed obsolete license_key; SQLite does not use this setting.".into())),
+            _ => (None, Some(format!("Removed {key}: busbar 1.5.5's SQLite store did not use this setting."))),
+        };
+        lines.extend(line);
+        if let Some(value) = keep {
+            kept.insert(key, value);
+        }
+    }
+    let budget = match kept.get("input_budget_bytes") {
+        None => usize::MAX,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| config("input_budget_bytes must be a positive integer".into()))?,
+    };
+    let mut own = kept.clone();
+    own.remove("input_budget_bytes");
+    let settings = Settings::parse(&serde_json::Value::Object(own).to_string()).map_err(config)?;
+    let canonical = if lines.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_vec(&serde_json::Value::Object(kept))
+                .map_err(|e| config(format!("invalid sqlite plugin config: {e}")))?,
+        )
+    };
+    Ok(Settled {
+        settings,
+        budget,
+        canonical,
+        lines,
+    })
 }
