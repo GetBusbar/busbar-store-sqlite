@@ -166,12 +166,15 @@ fn rows_of(c: &Connection, table: &str) -> Vec<String> {
 /// The IMPORT rows, in key order.
 fn import(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    c.prepare("SELECT key,value FROM records WHERE namespace=?1 ORDER BY key")
-        .unwrap()
+    let mut st = c
+        .prepare("SELECT key,value FROM records WHERE namespace=?1 ORDER BY key")
+        .unwrap();
+    let rows = st
         .query_map([IMPORT_NS.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
         .collect::<Result<_, _>>()
-        .unwrap()
+        .unwrap();
+    rows
 }
 
 fn int(cell: &Cell<'_>) -> i64 {
