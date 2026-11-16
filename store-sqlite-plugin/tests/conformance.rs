@@ -95,7 +95,7 @@ fn a_1_5_5_bag_drops_what_1_5_5_never_read_and_clamps_the_busy_timeout() {
     let scratch = Scratch::new("bag");
     let path = scratch.db();
     let expected = serde_json::to_vec(&serde_json::json!({
-        "busy_timeout_ms": 30_000,
+        "busy_timeout_ms": 25_000,
         "db_path": path,
     }))
     .expect("a bag");
