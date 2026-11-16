@@ -19,3 +19,7 @@ pub use v4::{door, MACRO_DOOR};
 mod source_interpretation;
 
 // Owner-controlled source paths are consumed only by the assembled application tests.
+
+#[cfg(test)]
+#[path = "tests/migrate_tests.rs"]
+mod migrate_tests;

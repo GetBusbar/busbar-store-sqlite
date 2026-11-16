@@ -61,19 +61,27 @@ fn assert_migration(migrate: impl Fn(&Value) -> MigrationAnswer, tag: &str) {
     let again = migrate(&expected);
     assert_eq!(again, Migrated::unchanged(expected).into());
 
-    // Only this obsolete field is removed. References, unknown future settings and every
-    // untouched JSON shape survive exactly; validation and reference resolution run later.
+    // The bag rule (MIGRATE-ON-BOOT §A5 settings): the new bag keeps exactly the keys and values
+    // 1.5.5 used. A reference survives exactly (resolution runs later); every other key, and a
+    // `busy_timeout_ms` 1.5.5 did not read as a number, is dropped with one report line each.
     let settings = json!({"db_path": {"env": "SQLITE_DB_SENTINEL"},
         "busy_timeout_ms": null, "future": [1, {"nested": true}], "license_key": null});
-    let mut expected = settings.clone();
-    expected.as_object_mut().unwrap().remove("license_key");
+    let expected = json!({"db_path": {"env": "SQLITE_DB_SENTINEL"}});
     let answer = migrate(&settings);
     assert_eq!(
         answer,
         Migrated::new(expected, answer.report.clone(), answer.needs.clone()).into()
     );
-    assert_eq!(answer.report.len(), 1);
-    assert!(!answer.report[0].contains("SENTINEL"));
+    assert_eq!(answer.report.len(), 3, "{:?}", answer.report);
+    for key in ["busy_timeout_ms", "future", "license_key"] {
+        assert_eq!(
+            answer.report.iter().filter(|l| l.contains(key)).count(),
+            1,
+            "{key}"
+        );
+    }
+    assert!(answer.report.iter().all(|l| !l.contains("SENTINEL")));
+    assert!(answer.needs.is_empty());
     for unchanged in [
         Value::Null,
         json!([]),

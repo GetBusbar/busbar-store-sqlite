@@ -137,12 +137,12 @@ fn dropped_native_door_reopens_same_dataset() {
     exercise(true);
 }
 
+/// MIGRATE-ON-BOOT §5 through the real loader, linked and dropped: the store's open migrates the
+/// 1.5.5 capture in place (its rows in IMPORT, its tables kept as `busbar155_*`) and leaves the
+/// stub that fails 1.5.5's own open; a 1.5.5 store holding recoverable credentials, opened by a
+/// host that admits no sealing, is refused with the file byte-identical.
 #[test]
-fn linked_and_dropped_bootstrap_freeze_legacy_without_ordinary_open() {
-    use busbar_contract::persistence::lifecycle::{
-        self, PreparedStore, Request, Response, SourceSelector,
-    };
-    use busbar_plugin_loader::store_v4::LoadedPrepared;
+fn linked_and_dropped_open_migrates_155_in_place_and_poisons_the_old_open() {
     for dropped in [false, true] {
         let scratch = Scratch::new();
         let path = scratch.0.join("source.db");
@@ -152,24 +152,89 @@ fn linked_and_dropped_bootstrap_freeze_legacy_without_ordinary_open() {
             &path,
         )
         .unwrap();
-        let original = std::fs::read(&path).unwrap();
-        let settings = serde_json::to_vec(&serde_json::json!({"db_path":path})).unwrap();
+        let refused = scratch.0.join("recoverable.db");
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../store-sqlite/tests/fixtures/v6-release-1.0.6.db"),
+            &refused,
+        )
+        .unwrap();
+        let original = std::fs::read(&refused).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         rt.block_on(async {
-            let dispatcher=Arc::new(Dispatcher::new(DispatchConfig::default(), busbar_contract::services::test_caller_binding()));let prepared=LoadedPrepared::new(plugin(dropped,&dispatcher),dispatcher,&settings,limits()).unwrap();
-            let limit=lifecycle::Bounds {items:128,bytes:1<<20};
-            let inspected=prepared.bootstrap(Arc::new(Request::Inspect {bounds:limit})).await.unwrap();
-            let Response::Inspected(inspected)=inspected.as_ref() else{panic!("inspection")};assert!(matches!(inspected.state, lifecycle::InspectionState::Legacy(_)));assert_eq!(std::fs::read(&path).unwrap(),original);
-            let begun=prepared.bootstrap(Arc::new(Request::BeginOrResume {expected_source:inspected.source.clone().unwrap(),route_digest:[7;32],target_format:lifecycle::CORE_FORMAT,operation_id:[8;16]})).await.unwrap();
-            let Response::Begun(upgrade)=begun.as_ref() else{panic!("upgrade")};
-            let table=upgrade.catalogue.iter().position(|table|table.name=="keys").unwrap() as u32;
-            let page=prepared.bootstrap(Arc::new(Request::SourcePage {upgrade:upgrade.reference.clone(),snapshot:upgrade.snapshot,family:inspected.source.as_ref().unwrap().format.unwrap().owner,selector:SourceSelector::Scan {table},cursor:None,bounds:limit})).await.unwrap();
-            let Response::SourcePage(page)=page.as_ref() else{panic!("source page")};assert!(!page.rows.is_empty());assert_eq!(page.snapshot,upgrade.snapshot);
-            let target=prepared.target(upgrade.reference.clone()).await.unwrap();assert_eq!(target.info(),upgrade.target);target.clock(upgrade.target.dataset).await.unwrap();
-            assert!(prepared.serving().is_err());assert_eq!(prepared.phase(),lifecycle::Phase::Upgrading);
-            let old=rusqlite::Connection::open(&path).unwrap();assert!(old.execute("INSERT INTO store_revision(id,revision) VALUES(0,0) ON CONFLICT(id) DO NOTHING",[]).is_err());
+            let settings = serde_json::to_vec(&serde_json::json!({ "db_path": path })).unwrap();
+            let dispatcher = Arc::new(Dispatcher::new(
+                DispatchConfig::default(),
+                busbar_contract::services::test_caller_binding(),
+            ));
+            let backend = LoadedPersistence::open(
+                plugin(dropped, &dispatcher),
+                dispatcher,
+                &settings,
+                limits(),
+            )
+            .await
+            .unwrap();
+            let info = backend.info();
+            assert_ne!(info.dataset, DatasetId([0; 16]));
+            backend.clock(info.dataset).await.unwrap();
+            drop(backend);
+
+            let settings = serde_json::to_vec(&serde_json::json!({ "db_path": refused })).unwrap();
+            let dispatcher = Arc::new(Dispatcher::new(
+                DispatchConfig::default(),
+                busbar_contract::services::test_caller_binding(),
+            ));
+            assert!(LoadedPersistence::open(
+                plugin(dropped, &dispatcher),
+                dispatcher,
+                &settings,
+                limits()
+            )
+            .await
+            .is_err());
         });
+        assert_eq!(std::fs::read(&refused).unwrap(), original);
+        let old = rusqlite::Connection::open(&path).unwrap();
+        let names = old
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            names,
+            [
+                "busbar155_audit_log",
+                "busbar155_credentials",
+                "busbar155_denylist",
+                "busbar155_keys",
+                "busbar155_store_meta",
+                "busbar155_store_revision",
+                "busbar155_usage_metering",
+                "busbar155_usage_windows",
+                "meta",
+                "records",
+                "slots",
+                "store_revision",
+            ]
+        );
+        let imported: i64 = old
+            .query_row(
+                "SELECT count(*) FROM records WHERE namespace=?1",
+                [&busbar_contract::persistence::control::IMPORT_NAMESPACE.0[..]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(imported > 1, "SUMMARY and the 1.5.5 rows");
+        assert!(old
+            .execute(
+                "INSERT INTO store_revision(id,revision) VALUES(0,0) ON CONFLICT(id) DO NOTHING",
+                []
+            )
+            .is_err());
     }
 }
