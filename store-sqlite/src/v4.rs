@@ -20,7 +20,7 @@ busbar_contract::statement_extensions!(EXTENSIONS: [
 busbar_contract::store_v4_door!(SqliteV4, "busbar-store-sqlite", env!("CARGO_PKG_VERSION"), 64,
     extensions: EXTENSIONS,
     settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("settings.schema.json")),
-    migrate: busbar_contract::abi::sdk::migrate::Migrator<crate::settings::SettingsMigration>,
+    migrate: busbar_contract::abi::sdk::migrate::Migrator<crate::migrate::Migration>,
     former_names: &["busbar-store-sqlite-plugin"],
 );
 type Value = Secret<Vec<u8>, Own>;
@@ -55,7 +55,7 @@ fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
     v.try_reserve_exact(n).map_err(|_| Failure::Overloaded)?;
     Ok(v)
 }
-fn random() -> Result<[u8; 16], String> {
+pub(crate) fn random() -> Result<[u8; 16], String> {
     loop {
         let mut v = [0; 16];
         getrandom::fill(&mut v).map_err(|_| "OS entropy unavailable")?;
@@ -732,6 +732,22 @@ fn settings(input: &[u8]) -> Result<(crate::settings::Settings, usize), String> 
         budget,
     ))
 }
+/// The recoverable gate (MIGRATE-ON-BOOT §5) as `open` asks it: core's verdict through
+/// `migrate.admit`, its text unchanged. With no host nothing can seal the credentials, so the store
+/// refuses (never open by default).
+fn admit(
+    host: Option<&Host<busbar_contract::plugin::markers::StoreKind>>,
+    n: u64,
+) -> Result<(), String> {
+    match host {
+        Some(host) => busbar_contract::abi::sdk::store::admit_recoverable(host, n)
+            .map_err(|refusal| refusal.to_string()),
+        None => Err(format!(
+            "CONFIG: this store holds {n} recoverable credentials (SigV4 secret keys) stored in \
+             the clear, and no host is present to admit them for sealing; nothing was written"
+        )),
+    }
+}
 fn open_current(s: &[u8], require_empty: bool) -> Result<(Connection, BackendInfo), String> {
     let (s, _budget) = settings(s)?;
     // Do not run schema migrations or journal PRAGMAs before inspection.
@@ -888,11 +904,77 @@ impl Backend for SqliteV4 {
     fn validate(s: &[u8]) -> Result<(), String> {
         settings(s).map(drop)
     }
+    /// MIGRATE-ON-BOOT §5: a 1.5.5 file is migrated in place before anything else reads it
+    /// (`migrate::run`); the recoverable gate asks the host through `migrate.admit`.
     fn open(
         s: &[u8],
         _: &[&[u8]],
-        _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
+        host: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
+        let (settings, _) = settings(s)?;
+        if let Ok((target, ..)) =
+            crate::legacy::native::configured_path(std::path::Path::new(&settings.db_path))
+        {
+            let target = target.to_str().ok_or("SQLite path unsupported")?;
+            crate::migrate::run(
+                target,
+                &mut |n: u64| admit(host.as_ref(), n),
+                &crate::migrate::Hooks::NONE,
+            )?;
+        }
+        Self::prepared(s)
+    }
+    fn connect(&self, _: &mut Op<'_>) -> Step<Result<(), String>> {
+        Step::Ready(self.connect_now())
+    }
+
+    fn connect_prepared(
+        &self,
+        _: &mut Op<'_>,
+        binding: &lifecycle::OpenBinding,
+    ) -> Step<Result<(), String>> {
+        Step::Ready(self.connect_binding(binding))
+    }
+    fn bootstrap(
+        &self,
+        _: &mut Op<'_>,
+        request: &lifecycle::Request<Own>,
+    ) -> Step<Result<lifecycle::Response<Own>, lifecycle::Error>> {
+        Step::Ready(self.bootstrap_now(request))
+    }
+    fn info(&self) -> BackendInfo {
+        self.facts()
+    }
+    fn read(&self, _: &mut Op<'_>, r: &Read) -> Step<Result<ReadResult<Own>, Failure>> {
+        Step::Ready(self.read_now(r))
+    }
+    fn scan(&self, _: &mut Op<'_>, r: &Scan) -> Step<Result<Page<Own>, Failure>> {
+        Step::Ready(self.scan_now(r))
+    }
+    fn commit(
+        &self,
+        _: &mut Op<'_>,
+        r: &PreparedCandidate<Own>,
+        slot: CommitSlot,
+    ) -> Step<Result<Committed<Own>, Failure>> {
+        Step::Ready(self.commit_now(r, slot))
+    }
+    fn clock(&self, _: &mut Op<'_>, d: DatasetId) -> Step<Result<ClockObservation, Failure>> {
+        Step::Ready(self.dataset(d).and_then(|()| {
+            let c = self.guard()?;
+            self.observation(&c)
+        }))
+    }
+}
+impl SqliteV4 {
+    /// `open` without the 1.5.5 data step: the lifecycle tests drive their 1.5.5 sources through
+    /// core's bootstrap requests, as before the self-migration.
+    #[cfg(test)]
+    fn unmigrated(s: &[u8]) -> Result<Self, String> {
+        Self::prepared(s)
+    }
+    /// The instance over the (now native, or still empty) file.
+    fn prepared(s: &[u8]) -> Result<Self, String> {
         let (settings, budget) = settings(s)?;
         let native = crate::legacy::native::Session::inspect(
             std::path::Path::new(&settings.db_path),
@@ -936,47 +1018,6 @@ impl Backend for SqliteV4 {
                 durability: Durability::Ephemeral,
             }),
         })
-    }
-    fn connect(&self, _: &mut Op<'_>) -> Step<Result<(), String>> {
-        Step::Ready(self.connect_now())
-    }
-
-    fn connect_prepared(
-        &self,
-        _: &mut Op<'_>,
-        binding: &lifecycle::OpenBinding,
-    ) -> Step<Result<(), String>> {
-        Step::Ready(self.connect_binding(binding))
-    }
-    fn bootstrap(
-        &self,
-        _: &mut Op<'_>,
-        request: &lifecycle::Request<Own>,
-    ) -> Step<Result<lifecycle::Response<Own>, lifecycle::Error>> {
-        Step::Ready(self.bootstrap_now(request))
-    }
-    fn info(&self) -> BackendInfo {
-        self.facts()
-    }
-    fn read(&self, _: &mut Op<'_>, r: &Read) -> Step<Result<ReadResult<Own>, Failure>> {
-        Step::Ready(self.read_now(r))
-    }
-    fn scan(&self, _: &mut Op<'_>, r: &Scan) -> Step<Result<Page<Own>, Failure>> {
-        Step::Ready(self.scan_now(r))
-    }
-    fn commit(
-        &self,
-        _: &mut Op<'_>,
-        r: &PreparedCandidate<Own>,
-        slot: CommitSlot,
-    ) -> Step<Result<Committed<Own>, Failure>> {
-        Step::Ready(self.commit_now(r, slot))
-    }
-    fn clock(&self, _: &mut Op<'_>, d: DatasetId) -> Step<Result<ClockObservation, Failure>> {
-        Step::Ready(self.dataset(d).and_then(|()| {
-            let c = self.guard()?;
-            self.observation(&c)
-        }))
     }
 }
 #[cfg(test)]

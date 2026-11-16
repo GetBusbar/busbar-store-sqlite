@@ -149,7 +149,10 @@ pub(crate) fn uninitialized(c: &Connection) -> Result<bool, Error> {
     Ok(version == 0 && application == 0)
 }
 pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
-    let catalog = catalogue(c)?;
+    let mut catalog = catalogue(c)?;
+    // A migrated store keeps its 1.5.5 tables as `busbar155_*`, the rollback source
+    // (MIGRATE-ON-BOOT §5); the native checks ignore them and their indexes and triggers.
+    catalog.retain(|o| !o.table.starts_with("busbar155_"));
     let mut statements = crate::v4::DDL
         .split(';')
         .filter(|s| !s.trim().is_empty())
@@ -574,7 +577,7 @@ pub(crate) enum Inspection {
     Legacy { physical: i64, descriptor: [u8; 32] },
     InProgress(Upgrade),
 }
-fn configured_path(input: &Path) -> Result<(PathBuf, bool, bool), Error> {
+pub(crate) fn configured_path(input: &Path) -> Result<(PathBuf, bool, bool), Error> {
     let text = input.to_str().ok_or(Error::Unsupported)?;
     if text == ":memory:" {
         return Ok((input.to_owned(), true, true));

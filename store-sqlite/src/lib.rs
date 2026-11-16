@@ -2,12 +2,14 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! SQLite implementation of the primitive Store persistence contract.
-//! Normal opens use the native schema and refuse historical databases.
-//! Native preparation freezes supported historical sources before automatic import.
+//! `open` migrates a busbar 1.5.5 file in place first (MIGRATE-ON-BOOT §5, `migrate.rs`), then
+//! opens the native schema; other historical databases are refused.
 
 #![forbid(unsafe_code)]
 
 mod legacy;
+/// The 1.5.5 upgrade: the settings bag rule and the data step.
+mod migrate;
 mod settings;
 
 /// The native primitive Store door, shared by linked and dropped-in installations.
