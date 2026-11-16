@@ -114,25 +114,3 @@ fn json_type(v: &serde_json::Value) -> &'static str {
         serde_json::Value::Object(_) => "an object",
     }
 }
-
-/// One-shot settings conversion runs before secret resolution, without opening a store.
-pub(crate) struct SettingsMigration;
-
-impl busbar_contract::abi::sdk::migrate::Migrate for SettingsMigration {
-    type Kind = busbar_contract::plugin::markers::StoreKind;
-    fn migrate(
-        mut settings: serde_json::Value,
-        _from: &str,
-    ) -> busbar_contract::abi::sdk::migrate::Migrated {
-        let removed = settings
-            .as_object_mut()
-            .is_some_and(|object| object.remove("license_key").is_some());
-        let mut migrated = busbar_contract::abi::sdk::migrate::Migrated::unchanged(settings);
-        if removed {
-            migrated
-                .report
-                .push("Removed obsolete license_key; SQLite does not use this setting.".into());
-        }
-        migrated
-    }
-}
