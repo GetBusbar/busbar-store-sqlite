@@ -44,10 +44,10 @@ fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
     for (token, kept) in [
         ("5000", Some("5000")),
         ("0", Some("0")),
-        ("30000", Some("30000")),
-        ("30001", Some("30000")),
-        ("2147483648", Some("30000")),
-        ("18446744073709551615", Some("30000")),
+        ("25000", Some("25000")),
+        ("25001", Some("25000")),
+        ("2147483648", Some("25000")),
+        ("18446744073709551615", Some("25000")),
         ("-1", None),
         ("-0", None),
         ("5000.0", None),
@@ -121,11 +121,11 @@ fn the_schema_and_open_agree_on_every_bag() {
             r#"{"db_path":":memory:","busy_timeout_ms":0,"input_budget_bytes":1024}"#,
             true,
         ),
-        (r#"{"busy_timeout_ms":30000}"#, true),
+        (r#"{"busy_timeout_ms":25000}"#, true),
         (r#"{"db_path":" "}"#, false),
         (r#"{"db_path":1}"#, false),
         (r#"{"busy_timeout_ms":-1}"#, false),
-        (r#"{"busy_timeout_ms":30001}"#, false),
+        (r#"{"busy_timeout_ms":25001}"#, false),
         (r#"{"input_budget_bytes":0}"#, false),
         (r#"[]"#, false),
     ];
@@ -134,7 +134,7 @@ fn the_schema_and_open_agree_on_every_bag() {
         assert_eq!(validator.is_valid(&value), accepted, "schema: {text}");
         // `settle` converts a bag the schema refuses only where 1.5.x accepted it (a larger or fractional
         // busy_timeout_ms is clamped or dropped); the bag shapes above that it refuses are refused by both.
-        if !text.contains("busy_timeout_ms\":-1") && !text.contains("30001") {
+        if !text.contains("busy_timeout_ms\":-1") && !text.contains("25001") {
             assert_eq!(settle(text.as_bytes()).is_ok(), accepted, "open: {text}");
         }
     }
@@ -143,4 +143,11 @@ fn the_schema_and_open_agree_on_every_bag() {
         serde_json::from_str(r#"{"license_key":{"env":"X"},"other":1}"#).unwrap();
     assert!(validator.is_valid(&old));
     assert!(settle(br#"{"license_key":{"env":"X"},"other":1}"#).is_ok());
+}
+
+#[test]
+fn the_busy_timeout_ceiling_stays_under_cores_30_s_store_call_budget() {
+    // Core applies one 30 s deadline to store commits and bootstrap (submit_watched); a lock wait that reaches it is a
+    // watchdog quarantine, not a plugin answer. The ceiling leaves room for more than one busy wait plus an fsync.
+    assert!(MAX_BUSY_MS < 30_000, "MAX_BUSY_MS = {MAX_BUSY_MS}");
 }

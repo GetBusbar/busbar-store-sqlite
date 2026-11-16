@@ -49,7 +49,7 @@ to core. SQLite uses a local host clock; sharing a file across hosts with indepe
 clocks is unsupported.
 
 The store converts itself when it opens (there is no separate migrate step). `open` settles the settings
-bag first: a 1.5.5 bag keeps `db_path` and a whole-number `busy_timeout_ms` (clamped to 30,000 ms, with a
+bag first: a 1.5.5 bag keeps `db_path` and a whole-number `busy_timeout_ms` (clamped to 25,000 ms, with a
 log line), keeps `input_budget_bytes`, and drops every other key with one log line naming it; the canonical
 bag is stated back to core, and a canonical bag is a fixed point. It then reads one marker in the file: a
 current file is opened with nothing written. A busbar 1.5.5 file is converted in place in one exclusive
@@ -77,7 +77,7 @@ store:
 | Setting | Required | Default | Notes |
 |---|---|---|---|
 | `db_path` | no | `busbar-governance.db` | Path to the SQLite database file, or a `file:` URI naming one (created `0600` like a plain path; only `mode=rw`, `mode=rwc`, `mode=memory` and `cache=private` are accepted for writable runtime access; locking/VFS overrides and shared-cache aliases are refused; missing `mode=rw` files are an open error, and `mode=ro` can be inspected but cannot acquire writable runtime authority). `:memory:` (or a `file:` URI with `mode=memory`) opens an in-process, non-durable database: everything, including `op_id` dedupe receipts and redeemed single-use tokens, is lost on restart. The opened store reports itself ephemeral, so busbar's boot-time ephemeral-store warning fires for it. |
-| `busy_timeout_ms` | no | `5000` | SQLite's `busy_timeout`, in milliseconds. `0` is accepted (a deliberate "never retry, fail fast on any contention" setting); a negative value, or one above 2147483647 (SQLite's 32-bit limit; larger silently disables the timeout), is rejected as a config error. |
+| `busy_timeout_ms` | no | `5000` | SQLite's `busy_timeout`, in milliseconds. `0` is accepted (a deliberate "never retry, fail fast on any contention" setting); a negative value, or one above 25000 (kept under core's 30 s store call budget), is rejected as a config error. |
 
 **`db_path` must be an explicit absolute path in any real deployment.** The
 `busbar-governance.db` default is resolved relative to the engine
