@@ -1,57 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! MIGRATE-ON-BOOT §5 for SQLite. [`Migration`] is the door's `migrate` (the settings bag rule).
-//! [`run`] is the data step `open` runs first: one marker read on the current path; else the 1.5.5
-//! structure check and the recoverable count on a read-only connection, the journal-mode probe
+//! MIGRATE-ON-BOOT §5 for SQLite (the settings bag rule is `settings::settle`). [`run`] is the data step
+//! `open` runs first: one marker read on the current path; else the 1.5.5 structure check and the recoverable count on a read-only connection, the journal-mode probe
 //! (live-writer check and lock in one), then one `BEGIN EXCLUSIVE` transaction: re-detect,
 //! recount, native DDL, R0 rows into IMPORT, verify both ways, SUMMARY, the 1.5.5 tables kept as
 //! `busbar155_*`, the stub, the marker, COMMIT. A kill before COMMIT leaves the file as it was.
 
-use busbar_contract::abi::sdk::migrate::{Migrate, Migrated};
-use busbar_contract::abi::sdk::store::cells::{self, table, Cell, IMPORT_NS};
-use busbar_contract::persistence::archive::Hasher;
+use crate::cells::{self, table, Cell};
+use busbar_plugin_abi::store::IMPORT_NS;
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::v4::{PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
+use crate::schema::{PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION, SLOT_ERA_VERSION};
 
-/// SQLite's largest busy timeout (a 32-bit millisecond count).
-const MAX_BUSY: u64 = 2_147_483_647;
-
-/// From 1.5.5 the bag keeps what store-sqlite v1.0.6 read: `db_path`, and `busy_timeout_ms` when
-/// its typed reading is a whole number (clamped, with a line). Every other key is dropped with one
-/// line naming it. Any other `from` is a current bag, echoed.
-pub(crate) struct Migration;
-
-impl Migrate for Migration {
-    type Kind = busbar_contract::plugin::markers::StoreKind;
-    fn migrate(settings: serde_json::Value, from: &str) -> Migrated {
-        let serde_json::Value::Object(bag) = settings else {
-            return Migrated::unchanged(settings);
-        };
-        if from != "1.5.5" {
-            return Migrated::unchanged(serde_json::Value::Object(bag));
-        }
-        let (mut kept, mut report) = (serde_json::Map::new(), Vec::new());
-        for (key, value) in bag {
-            let (keep, line) = match (key.as_str(), value.as_u64()) {
-                ("db_path", _) | ("busy_timeout_ms", Some(0..=MAX_BUSY)) => (Some(value), None),
-                ("busy_timeout_ms", Some(_)) => (Some(MAX_BUSY.into()), Some(format!("Set busy_timeout_ms to {MAX_BUSY}, the largest busy timeout SQLite accepts."))),
-                ("busy_timeout_ms", None) => (None, Some("Removed busy_timeout_ms: busbar 1.5.5 did not read it as a whole number of milliseconds and used its default.".into())),
-                ("license_key", _) => (None, Some("Removed obsolete license_key; SQLite does not use this setting.".into())),
-                _ => (None, Some(format!("Removed {key}: busbar 1.5.5's SQLite store did not use this setting."))),
-            };
-            report.extend(line);
-            if let Some(value) = keep {
-                kept.insert(key, value);
-            }
-        }
-        Migrated::new(serde_json::Value::Object(kept), report, Vec::new())
-    }
+/// What the data step needs from the host: the recoverable gate (`h.migrate_admit`, its refusal text carried
+/// unchanged), a source of nonzero 16-byte identities (`h.random`) and the SHA-256 chain the SUMMARY digest is built
+/// with (`h.digest`: the chain value, then a row's key and value). A plugin has no OS entropy and no hash of its own.
+pub(crate) struct Env<'a> {
+    pub(crate) gate: &'a mut dyn FnMut(u64) -> Result<(), String>,
+    pub(crate) mint: &'a mut dyn FnMut() -> Result<[u8; 16], String>,
+    pub(crate) chain: &'a mut dyn FnMut(&[u8; 32], &[u8], &[u8]) -> Result<[u8; 32], String>,
 }
 
 /// What the data step found and did.
@@ -124,13 +96,9 @@ const LIVE: &str = "LIVE_WRITER: another process holds this SQLite file open (a 
     1.5.5 keeps it in WAL mode, idle or not; or a client such as the sqlite3 CLI): stop every \
     1.5.5 instance and close the file's other clients, then start 1.6.0 again; nothing was written";
 
-/// The data step on the file at `path`. `gate` is asked for the count of recoverable credentials
+/// The data step on the file at `path`. `env.gate` is asked for the count of recoverable credentials
 /// before anything is written; its refusal is returned unchanged.
-pub(crate) fn run(
-    path: &str,
-    gate: &mut dyn FnMut(u64) -> Result<(), String>,
-    hooks: &Hooks<'_>,
-) -> Result<Arm, String> {
+pub(crate) fn run(path: &str, env: &mut Env<'_>, hooks: &Hooks<'_>) -> Result<Arm, String> {
     if path == ":memory:" {
         return Ok(Arm::Ephemeral);
     }
@@ -153,12 +121,12 @@ pub(crate) fn run(
             Ok(Ok(arm)) => return Ok(arm),
             Ok(Err(n0)) => {
                 if n0 > 0 && n0 != admitted {
-                    gate(n0)?;
+                    (env.gate)(n0)?;
                     admitted = n0;
                 }
                 (hooks.before_probe)(file);
                 step(hooks, "probe")?;
-                probe(file, hooks.busy).and_then(|c| transact(c, &mut *gate, admitted, hooks))
+                probe(file, hooks.busy).and_then(|c| transact(c, env, admitted, hooks))
             }
             Err(e) => Err(e),
         };
@@ -212,7 +180,7 @@ fn detect(c: &Connection) -> Result<Option<Arm>, String> {
     let unsupported = match marker {
         Ok(Some(n)) if n == PHYSICAL_VERSION => return Ok(Some(Arm::Current)),
         Ok(Some(n)) if n > PHYSICAL_VERSION => return Err(format!("NEWER: this store was written by a newer busbar (store format {n}, this build reads {PHYSICAL_VERSION}); start that busbar, or restore the backup taken before it")),
-        Ok(Some(n)) if n == RECEIPT_ERA_VERSION => Some((n, RECEIPT_ERA_REFUSAL)),
+        Ok(Some(n)) if n == RECEIPT_ERA_VERSION || n == SLOT_ERA_VERSION => Some((n, RECEIPT_ERA_REFUSAL)),
         Ok(Some(n)) => Some((n, "from a pre-release busbar 1.6 build")),
         Ok(None) => return Err("UNKNOWN: the native marker `meta.physical_format` is not a 4-byte store format; nothing was written".into()),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
@@ -371,7 +339,7 @@ fn probe(file: &Path, busy: Duration) -> Result<Connection, String> {
 /// (dropping its EXCLUSIVE lock); the connection never enters WAL.
 fn transact(
     mut c: Connection,
-    gate: &mut dyn FnMut(u64) -> Result<(), String>,
+    env: &mut Env<'_>,
     admitted: u64,
     hooks: &Hooks<'_>,
 ) -> Result<Arm, String> {
@@ -386,11 +354,11 @@ fn transact(
     step(hooks, "gate")?;
     let n1 = recoverable(conn)?;
     if n1 > 0 && n1 != admitted {
-        gate(n1)?;
+        (env.gate)(n1)?;
     }
     step(hooks, "convert")?;
-    conn.execute_batch(crate::v4::DDL).map_err(store)?;
-    let (emitted, digest) = write(conn, hooks.skip)?;
+    conn.execute_batch(crate::schema::DDL).map_err(store)?;
+    let (emitted, digest) = write(conn, hooks.skip, &mut *env.chain)?;
     (hooks.after_convert)(conn);
     step(hooks, "verify")?;
     let (source, headless) = verify(conn, &emitted)?;
@@ -402,7 +370,7 @@ fn transact(
     summary.extend([Cell::Int(headless), Cell::Int(0), Cell::Blob(&digest)]);
     let (key, value) = (cells::key(table::SUMMARY, &[]), cells::value(&summary));
     let insert = "INSERT INTO records VALUES(?1,?2,?3)";
-    conn.execute(insert, params![IMPORT_NS.0.as_slice(), key, value])
+    conn.execute(insert, params![IMPORT_NS.as_slice(), key, value])
         .map_err(store)?;
     step(hooks, "poison")?;
     for name in ROWS
@@ -415,13 +383,13 @@ fn transact(
     }
     // The stub is this store's empty-origin barrier, as a fresh store has it: 1.5.5's
     // `store_revision` with triggers that abort every write, so 1.5.5's open fails at its seed.
-    crate::legacy::native::install_empty_origin(conn).map_err(|e| {
+    crate::schema::install_empty_origin(conn).map_err(|e| {
         format!("STORE: the 1.5.5 stub was not written ({e:?}); nothing was written")
     })?;
     step(hooks, "record")?;
     let mut meta = vec![("physical_format", PHYSICAL_VERSION.to_le_bytes().to_vec())];
     for key in ["dataset", "atomic_domain", "clock_authority"] {
-        meta.push((key, crate::v4::random()?.to_vec()));
+        meta.push((key, (env.mint)()?.to_vec()));
     }
     for (key, value) in meta {
         let insert = conn.execute("INSERT INTO meta VALUES(?1,?2)", params![key, value]);
@@ -534,23 +502,25 @@ fn usage_cell(rows: &[Window], key: &mut Vec<u8>, value: &mut Vec<u8>) {
 }
 
 /// Every R0 row into IMPORT, insert-only (the namespace was created empty in this transaction):
-/// the rows written per tag, and the SUMMARY digest over them.
-fn write(c: &Connection, skip: &dyn Fn(u8, u64) -> bool) -> Result<([u64; 8], [u8; 32]), String> {
-    let (mut emitted, mut hasher) = ([0u64; 8], Hasher::new());
+/// the rows written per tag, and the SUMMARY digest over them (a SHA-256 chain: each row folds its key and value
+/// into the previous value, starting from 32 zero bytes).
+fn write(
+    c: &Connection,
+    skip: &dyn Fn(u8, u64) -> bool,
+    chain: &mut dyn FnMut(&[u8; 32], &[u8], &[u8]) -> Result<[u8; 32], String>,
+) -> Result<([u64; 8], [u8; 32]), String> {
+    let (mut emitted, mut digest) = ([0u64; 8], [0u8; 32]);
     let insert = "INSERT INTO records VALUES(?1,?2,?3)";
     let mut insert = c.prepare(insert).map_err(store)?;
     convert(c, skip, &mut |tag, key, value| {
         insert
-            .execute(params![IMPORT_NS.0.as_slice(), key, value])
+            .execute(params![IMPORT_NS.as_slice(), key, value])
             .map_err(store)?;
-        for part in [key, value] {
-            hasher.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
-            hasher.update(part);
-        }
+        digest = chain(&digest, key, value)?;
         emitted[usize::from(tag)] += 1;
         Ok(())
     })?;
-    Ok((emitted, hasher.finish()))
+    Ok((emitted, digest))
 }
 
 /// Verify both ways (§A5): every R0 row the source reads is in IMPORT byte for byte; IMPORT holds
@@ -561,7 +531,7 @@ fn verify(c: &Connection, emitted: &[u64; 8]) -> Result<([i64; 8], i64), String>
     let mut lookup = c.prepare(lookup).map_err(store)?;
     convert(c, &|_, _| false, &mut |tag, key, value| {
         let stored: Option<Vec<u8>> = lookup
-            .query_row(params![IMPORT_NS.0.as_slice(), key], |r| r.get(0))
+            .query_row(params![IMPORT_NS.as_slice(), key], |r| r.get(0))
             .optional()
             .map_err(store)?;
         match stored.as_deref() == Some(value) {
@@ -572,7 +542,7 @@ fn verify(c: &Connection, emitted: &[u64; 8]) -> Result<([i64; 8], i64), String>
     let (mut rows, mut fold, mut heads, mut headless) = ([0u64; 8], [0u64; 8], [0i128; 2], 0);
     let scan = "SELECT key,value FROM records WHERE namespace=?1";
     let mut scan = c.prepare(scan).map_err(store)?;
-    let mut all = scan.query([IMPORT_NS.0.as_slice()]).map_err(store)?;
+    let mut all = scan.query([IMPORT_NS.as_slice()]).map_err(store)?;
     while let Some(row) = all.next().map_err(store)? {
         let (key, value): (Vec<u8>, Vec<u8>) =
             (row.get(0).map_err(store)?, row.get(1).map_err(store)?);

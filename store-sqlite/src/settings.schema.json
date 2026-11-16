@@ -4,7 +4,6 @@
     "object",
     "null"
   ],
-  "additionalProperties": false,
   "default": {},
   "properties": {
     "db_path": {
@@ -22,9 +21,9 @@
         "null"
       ],
       "minimum": 0,
-      "maximum": 2147483647,
+      "maximum": 30000,
       "default": 5000,
-      "description": "Busy timeout in milliseconds. Omitted or null uses 5000. Fractional or exponent JSON number spellings are refused by the parser.",
+      "description": "Busy timeout in milliseconds, at most 30000 (a 1.5.x value above it is clamped on open). Omitted or null uses 5000. A value that is not a whole number is dropped on open.",
       "x-busbar-integer-token": "signed"
     },
     "input_budget_bytes": {

@@ -5,7 +5,7 @@ version = "1.6.0"
 publish.workspace = true   # first-party signed cdylib, shipped as a packed/signed tarball, not to crates.io
 edition.workspace = true
 rust-version.workspace = true
-description = "First-party signed kind:store plugin cdylib: the SQLite governance store packaged as a droppable busbar plugin exporting the store C ABI. Drop the built library into the plugins folder and set store.module: sqlite."
+description = "First-party signed kind:store plugin cdylib: the SQLite governance store packaged as a droppable busbar plugin. Drop the built library into the plugins folder and set store.module: sqlite."
 license.workspace = true
 repository.workspace = true
 
@@ -13,37 +13,27 @@ repository.workspace = true
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: REQUIRED for `cargo test` to emit the cdylib artifact native conformance and migration tests load.
+# cdylib: the DROPPED-IN image, exporting `busbar_plugin`.
+# rlib: REQUIRED for `cargo test` to emit the cdylib artifact the conformance tests load.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may export
+# it (compiled in = dropped in, one table: a busbar build that links this crate as a row must carry no export
+# symbol). OFF by default; the dropped-in artifact is the release lib of this package with `--features dropped-in`,
+# produced in its own CI step with no dev units (IF §14, §15.11).
+dropped-in = []
+
 [dependencies]
-# THE LOGIC, same repo: its `v4::door` is the door this image exports.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-store-sqlite = { path = "../store-sqlite" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# THE ONE TEST FACADE (SDK-SAFE-TEST-HOST): conformance.rs, no_retention.rs and settings_schema.rs load
-# the linked door and the built cdylib and drive the store through `busbar_plugin_test` (`Host`,
-# `Image`, `rendering_of`); tests/abi_scan.rs runs R131 over the repository. Never in the artifact.
+# The conformance suites (IF §14) and the R131 scan: the only busbar dev-dependency (rule 1b).
 busbar-plugin-test = { workspace = true }
-# `test_caller_binding` (behind the contract's dev-only `test-seal`) for `Host::new`, which the
-# repository enables itself (busbar-plugin-test src/host_target/mod.rs).
-busbar-contract = { workspace = true, features = ["test-seal"] }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
-# Dev-only: native persistence calls are asynchronous.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
-# LEFT OUT of the facade port until the SDK row each needs exists (STH-P); delete these rows when the
-# last of them is ported:
-# - busbar-plugin-loader: conformance.rs `linked_and_dropped_bootstrap_freeze_legacy_without_ordinary_open`
-#   (`store_v4::LoadedPrepared`), former_names.rs (`boot::{select, Candidate, Uses}`),
-#   settings_migration.rs (`dispatch::{load::raw, migrate}`), reference_db_path.rs (the loaded plugin's
-#   `secret_refs`/`reference_fields`/`name`) and kernel_startup_kit.rs.
-# - busbar-kernel and async-trait: kernel_startup_kit.rs (the kernel's `store_kit` Startup conformance).
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-busbar-kernel = { workspace = true, features = ["test-support"] }
-async-trait = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_SQLITE_CDYLIB", "BUSBAR_BOOTSTRAP_TEST_STORE_PLUGIN"]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]
