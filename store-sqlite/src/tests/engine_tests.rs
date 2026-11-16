@@ -1,0 +1,1374 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The store's own cases over raw candidates (STORE-TRANSACTIONS §8 item 18, the memory subset of the SDK store
+//! cases), driven through the engine with no host: requests are encoded with the SDK's own records, answers
+//! decoded with them. The store's clock is SQLite's own, so a time guard is built from `now(&e)`.
+
+use crate::engine::Engine;
+use crate::schema::PHYSICAL_VERSION;
+use crate::settings::Settings;
+use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::records::{Rec, Records, Reply, Writer};
+use busbar_plugin_abi::store as wire;
+
+const DATASET: [u8; 16] = [7; 16];
+const ATOMIC: [u8; 16] = [6; 16];
+const AUTHORITY: [u8; 16] = [5; 16];
+const NS: [u8; 16] = [9; 16];
+const OTHER: [u8; 16] = [8; 16];
+const WRITER: [u8; 16] = [2; 16];
+
+/// An engine over a fresh in-memory file whose three identities are the constants above.
+fn engine() -> Engine {
+    engine_with(usize::MAX)
+}
+
+fn engine_with(budget: usize) -> Engine {
+    let mut ids = [DATASET, ATOMIC, AUTHORITY].into_iter();
+    let settings = Settings::parse(r#"{"db_path":":memory:"}"#).expect("settings");
+    Engine::open(&settings, budget, &mut || {
+        ids.next().ok_or("no identity".to_owned())
+    })
+    .expect("opens")
+}
+
+/// A condition: (namespace, key, expected). `None` = ABSENT.
+type Condition = ([u8; 16], Vec<u8>, Option<Vec<u8>>);
+
+enum Mutation {
+    Put([u8; 16], Vec<u8>, Vec<u8>),
+    Delete([u8; 16], Vec<u8>),
+    /// namespace, prefix, exact key length
+    Range([u8; 16], Vec<u8>, u64),
+}
+
+struct Candidate {
+    dataset: [u8; 16],
+    writer: [u8; 16],
+    op: u8,
+    slot: u32,
+    seq: u64,
+    guard: wire::TimeGuard,
+    fences: Vec<Condition>,
+    predicates: Vec<Condition>,
+    mutations: Vec<Mutation>,
+}
+
+fn candidate(op: u8, seq: u64, mutations: Vec<Mutation>) -> Candidate {
+    Candidate {
+        dataset: DATASET,
+        writer: WRITER,
+        op,
+        slot: 0,
+        seq,
+        guard: wire::TimeGuard {
+            flags: 0,
+            _r: 0,
+            not_before: 0,
+            before: 0,
+        },
+        fences: vec![],
+        predicates: vec![],
+        mutations,
+    }
+}
+
+fn put(key: &[u8], value: &[u8]) -> Mutation {
+    Mutation::Put(NS, key.to_vec(), value.to_vec())
+}
+
+fn absent(key: &[u8]) -> Condition {
+    (NS, key.to_vec(), None)
+}
+
+fn exact(key: &[u8], value: &[u8]) -> Condition {
+    (NS, key.to_vec(), Some(value.to_vec()))
+}
+
+fn condition(w: &mut Reply, record: u16, (ns, key, expected): &Condition) {
+    let (tag, tail) = match expected {
+        None => (wire::PREDICATE_ABSENT, vec![]),
+        Some(value) => (wire::PREDICATE_EXACT, value.clone()),
+    };
+    let head = wire::PredicateRec {
+        namespace: *ns,
+        tag,
+        key_len: key.len() as u32,
+    };
+    w.put_pod_tail(record, &head, &[key.as_slice(), tail.as_slice()].concat())
+        .expect("a condition fits");
+}
+
+fn encode(c: &Candidate) -> Vec<u8> {
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::CAND_HEAD,
+        &wire::CandHead {
+            id: wire::AttemptId {
+                dataset: c.dataset,
+                writer: c.writer,
+                operation: [c.op; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: wire::CODEC_VERSION,
+            slot: c.slot,
+            seq: c.seq,
+            guard: c.guard,
+        },
+    )
+    .expect("the head fits");
+    for f in &c.fences {
+        condition(&mut w, wire::tag::FENCE, f);
+    }
+    for p in &c.predicates {
+        condition(&mut w, wire::tag::PREDICATE, p);
+    }
+    for m in &c.mutations {
+        let (head, tail) = match m {
+            Mutation::Put(ns, key, value) => (
+                wire::MutationRec {
+                    namespace: *ns,
+                    tag: wire::MUTATION_PUT,
+                    key_len: key.len() as u32,
+                    exact_length: 0,
+                },
+                [key.as_slice(), value.as_slice()].concat(),
+            ),
+            Mutation::Delete(ns, key) => (
+                wire::MutationRec {
+                    namespace: *ns,
+                    tag: wire::MUTATION_DELETE,
+                    key_len: key.len() as u32,
+                    exact_length: 0,
+                },
+                key.clone(),
+            ),
+            Mutation::Range(ns, prefix, len) => (
+                wire::MutationRec {
+                    namespace: *ns,
+                    tag: wire::MUTATION_DELETE_RANGE,
+                    key_len: prefix.len() as u32,
+                    exact_length: *len,
+                },
+                prefix.clone(),
+            ),
+        };
+        w.put_pod_tail(wire::tag::MUTATION, &head, &tail)
+            .expect("a mutation fits");
+    }
+    w.put(wire::tag::RESULT, b"result")
+        .expect("the result fits");
+    w.as_bytes().to_vec()
+}
+
+/// A deterministic stand-in for the host's digest: equal bytes, equal fingerprint.
+fn fp_of(bytes: &[u8]) -> [u8; 32] {
+    let mut fp = [0u8; 32];
+    for (i, b) in bytes.iter().enumerate() {
+        fp[i % 32] = fp[i % 32].wrapping_mul(31).wrapping_add(*b);
+    }
+    fp
+}
+
+fn first(reply: &Reply) -> Rec<'_> {
+    Records::new(reply.as_bytes())
+        .next_rec()
+        .expect("an answer record")
+        .expect("a well-formed record")
+}
+
+fn try_commit(e: &Engine, c: &Candidate) -> Result<wire::Committed, Fail> {
+    let bytes = encode(c);
+    let mut out = Reply::new();
+    e.commit(&bytes, fp_of(&bytes), &mut out)?;
+    let rec = first(&out);
+    assert_eq!(rec.tag, wire::tag::COMMITTED);
+    let done = rec.pod::<wire::Committed>().expect("a COMMITTED record");
+    assert_eq!(
+        done.authority, AUTHORITY,
+        "every answer names the store's authority"
+    );
+    Ok(done)
+}
+
+fn commit(e: &Engine, c: &Candidate) -> wire::Committed {
+    try_commit(e, c).expect("the commit answers")
+}
+
+fn code(e: &Engine, c: &Candidate) -> u32 {
+    commit(e, c).code
+}
+
+/// The store's own UTC, as `clock` answers it.
+fn now(e: &Engine) -> u64 {
+    let mut out = Reply::new();
+    e.clock(&DATASET, &mut out).expect("the clock answers");
+    first(&out)
+        .pod::<wire::ClockRec>()
+        .expect("a CLOCK record")
+        .observed_at
+}
+
+fn window(e: &Engine, from: i64, to: i64) -> wire::TimeGuard {
+    let at = i64::try_from(now(e)).expect("a time");
+    wire::TimeGuard {
+        flags: wire::TIME_NOT_BEFORE | wire::TIME_BEFORE,
+        _r: 0,
+        not_before: u64::try_from(at + from).expect("a time"),
+        before: u64::try_from(at + to).expect("a time"),
+    }
+}
+
+fn read_at(
+    e: &Engine,
+    ns: [u8; 16],
+    keys: &[&[u8]],
+    guard: wire::TimeGuard,
+) -> Option<Vec<Option<Vec<u8>>>> {
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: DATASET,
+            guard,
+        },
+    )
+    .unwrap();
+    for key in keys {
+        w.put_pod_tail(wire::tag::ADDRESS, &wire::AddressRec { namespace: ns }, key)
+            .unwrap();
+    }
+    let mut out = Reply::new();
+    e.read(w.as_bytes(), &mut out).expect("the read answers");
+    let mut recs = Records::new(out.as_bytes());
+    let done = recs
+        .next_rec()
+        .unwrap()
+        .unwrap()
+        .pod::<wire::ReadDone>()
+        .unwrap();
+    assert_eq!(done.authority, AUTHORITY);
+    assert!(
+        done.observed_at.abs_diff(now(e)) <= 5,
+        "the store's own clock"
+    );
+    if done.code == wire::READ_TIME_GUARD_FAILED {
+        assert!(
+            recs.next_rec().is_none(),
+            "a failed guard answers no values"
+        );
+        return None;
+    }
+    assert_eq!(done.code, wire::READ_VALUES);
+    let mut values = vec![];
+    for _ in keys {
+        let rec = recs.next_rec().unwrap().unwrap();
+        assert_eq!(rec.tag, wire::tag::VALUE);
+        let (head, tail) = rec.pod_tail::<wire::ValueRec>().unwrap();
+        values.push((head.found == 1).then(|| tail.to_vec()));
+    }
+    assert!(recs.next_rec().is_none());
+    Some(values)
+}
+
+fn unguarded() -> wire::TimeGuard {
+    wire::TimeGuard {
+        flags: 0,
+        _r: 0,
+        not_before: 0,
+        before: 0,
+    }
+}
+
+fn get(e: &Engine, key: &[u8]) -> Option<Vec<u8>> {
+    read_at(e, NS, &[key], unguarded())
+        .expect("unguarded")
+        .remove(0)
+}
+
+struct Page {
+    code: u32,
+    continuation: u32,
+    generation: u64,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    next: Option<Vec<u8>>,
+}
+
+fn try_scan(
+    e: &Engine,
+    ns: [u8; 16],
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    generation: Option<u64>,
+    max_rows: u32,
+    max_bytes: u64,
+) -> Result<Page, Fail> {
+    let mut flags = 0;
+    if after.is_some() {
+        flags |= wire::SCAN_FLAG_AFTER;
+    }
+    if generation.is_some() {
+        flags |= wire::SCAN_FLAG_GENERATION;
+    }
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::SCAN_HEAD,
+        &wire::ScanHead {
+            dataset: DATASET,
+            namespace: ns,
+            flags,
+            max_rows,
+            generation: generation.unwrap_or(0),
+            max_bytes,
+        },
+    )
+    .unwrap();
+    w.put(wire::tag::SCAN_PREFIX, prefix).unwrap();
+    if let Some(after) = after {
+        w.put(wire::tag::SCAN_AFTER, after).unwrap();
+    }
+    let mut out = Reply::new();
+    e.scan(w.as_bytes(), &mut out)?;
+    let mut recs = Records::new(out.as_bytes());
+    let done = recs
+        .next_rec()
+        .unwrap()
+        .unwrap()
+        .pod::<wire::ScanDone>()
+        .unwrap();
+    let (mut rows, mut next) = (vec![], None);
+    while let Some(rec) = recs.next_rec() {
+        let rec = rec.unwrap();
+        match rec.tag {
+            wire::tag::ROW => {
+                let (head, tail) = rec.pod_tail::<wire::RowRec>().unwrap();
+                let (key, value) = tail.split_at(head.key_len as usize);
+                rows.push((key.to_vec(), value.to_vec()));
+            }
+            wire::tag::NEXT => next = Some(rec.body.to_vec()),
+            other => panic!("unexpected record {other:#x}"),
+        }
+    }
+    Ok(Page {
+        code: done.code,
+        continuation: done.continuation,
+        generation: done.generation,
+        rows,
+        next,
+    })
+}
+
+fn scan(e: &Engine, prefix: &[u8], after: Option<&[u8]>, max_rows: u32) -> Page {
+    try_scan(e, NS, prefix, after, None, max_rows, u64::MAX).expect("the scan answers")
+}
+
+fn is_invalid(fail: &Fail) -> bool {
+    fail.code() == refused::R_INVALID
+}
+
+// ---- the slot mechanic (items 8.1-8.4, 8.9, 8.10) ----
+
+#[test]
+fn a_first_commit_applies_and_a_replay_answers_the_recorded_verdict_at_its_original_time() {
+    let e = engine();
+    let c = candidate(1, 1, vec![put(b"k", b"v")]);
+    let applied = commit(&e, &c);
+    assert_eq!(applied.code, wire::COMMIT_APPLIED);
+    assert!(applied.observed_at.abs_diff(now(&e)) <= 5);
+    assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+    // The same candidate again: the recorded verdict at the recorded time, and nothing re-applied.
+    let replay = commit(&e, &c);
+    assert_eq!(
+        (replay.code, replay.observed_at),
+        (wire::COMMIT_APPLIED, applied.observed_at)
+    );
+    assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+}
+
+#[test]
+fn an_equal_sequence_with_other_bytes_is_an_op_id_conflict_and_an_earlier_one_is_stale() {
+    let e = engine();
+    assert_eq!(
+        code(&e, &candidate(1, 5, vec![put(b"k", b"1")])),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(
+        code(&e, &candidate(2, 5, vec![put(b"k", b"2")])),
+        wire::COMMIT_OPID_CONFLICT
+    );
+    assert_eq!(
+        code(&e, &candidate(3, 4, vec![put(b"k", b"3")])),
+        wire::COMMIT_STALE
+    );
+    assert_eq!(get(&e, b"k"), Some(b"1".to_vec()), "neither wrote anything");
+    // A later sequence on the same slot is a fresh evaluation.
+    assert_eq!(
+        code(&e, &candidate(4, 6, vec![put(b"k", b"4")])),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(get(&e, b"k"), Some(b"4".to_vec()));
+}
+
+#[test]
+fn a_recorded_conflict_and_a_recorded_time_guard_failure_replay_as_they_were() {
+    let e = engine();
+    let mut conflict = candidate(1, 1, vec![put(b"k", b"v")]);
+    conflict.predicates = vec![exact(b"k", b"never")];
+    assert_eq!(code(&e, &conflict), wire::COMMIT_CONDITION_CONFLICT);
+    assert_eq!(code(&e, &conflict), wire::COMMIT_CONDITION_CONFLICT);
+
+    // The store's own clock is far past the epoch, so a guard that ended in 1970 has already failed.
+    let before = |n: u64| wire::TimeGuard {
+        flags: wire::TIME_BEFORE,
+        _r: 0,
+        not_before: 0,
+        before: n,
+    };
+    let mut open = candidate(2, 1, vec![put(b"k", b"v")]);
+    open.slot = 1;
+    open.guard = before(now(&e) + 3600);
+    let applied = commit(&e, &open);
+    assert_eq!(applied.code, wire::COMMIT_APPLIED);
+    let mut late = candidate(3, 1, vec![put(b"k", b"w")]);
+    late.slot = 2;
+    late.guard = before(1);
+    let failed = commit(&e, &late);
+    assert_eq!(failed.code, wire::COMMIT_TIME_GUARD_FAILED);
+    let replay = commit(&e, &late);
+    assert_eq!(
+        (replay.code, replay.observed_at),
+        (wire::COMMIT_TIME_GUARD_FAILED, failed.observed_at)
+    );
+    assert_eq!(
+        get(&e, b"k"),
+        Some(b"v".to_vec()),
+        "the failed guard wrote nothing"
+    );
+}
+
+#[test]
+fn slot_fields_outside_the_bounds_are_refused_and_touch_nothing() {
+    let e = engine();
+    let mut over = candidate(1, 1, vec![put(b"k", b"v")]);
+    over.slot = wire::MAX_SLOTS;
+    let mut zero_seq = candidate(2, 0, vec![put(b"k", b"v")]);
+    zero_seq.slot = 3;
+    let mut fenced_with_seq = candidate(3, 1, vec![put(b"k", b"v")]);
+    fenced_with_seq.slot = wire::SLOT_SELF_FENCED;
+    for c in [over, zero_seq, fenced_with_seq] {
+        let fail = try_commit(&e, &c).err().expect("refused");
+        assert!(is_invalid(&fail));
+    }
+    assert_eq!(get(&e, b"k"), None);
+}
+
+#[test]
+fn a_self_fenced_commit_applies_without_a_slot_row_and_every_send_evaluates() {
+    let e = engine();
+    let mut c = candidate(1, 0, vec![put(b"k", b"v")]);
+    c.slot = wire::SLOT_SELF_FENCED;
+    assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+    // No slot row: the same candidate is evaluated again, not replayed.
+    c.predicates = vec![absent(b"k")];
+    assert_eq!(code(&e, &c), wire::COMMIT_CONDITION_CONFLICT);
+}
+
+#[test]
+fn a_candidate_for_another_dataset_is_refused() {
+    let e = engine();
+    let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
+    c.dataset = [1; 16];
+    assert!(is_invalid(&try_commit(&e, &c).err().expect("refused")));
+}
+
+// ---- fences, guard, predicates (M1 steps 3-4) ----
+
+#[test]
+fn a_failed_fence_answers_fenced_and_leaves_no_slot_record() {
+    let e = engine();
+    let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
+    c.slot = 1;
+    c.fences = vec![exact(b"root", b"r1")];
+    assert_eq!(code(&e, &c), wire::COMMIT_FENCED);
+    assert_eq!(get(&e, b"k"), None);
+    // The same sequence now applies: the fenced send recorded nothing (C2).
+    assert_eq!(
+        code(&e, &candidate(2, 1, vec![put(b"root", b"r1")])),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+}
+
+#[test]
+fn a_fence_and_a_predicate_on_one_address_are_independent_sets() {
+    let e = engine();
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"root", b"r1")])),
+        wire::COMMIT_APPLIED
+    );
+    let mut c = candidate(2, 1, vec![put(b"k", b"v")]);
+    c.fences = vec![exact(b"root", b"r1")];
+    c.predicates = vec![exact(b"root", b"r1")];
+    c.slot = 1;
+    assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+    // An empty or other value is FENCED, never an error (C3).
+    for value in [&b""[..], b"other"] {
+        let mut stale = candidate(3, 1, vec![put(b"k", b"w")]);
+        stale.slot = 2;
+        stale.fences = vec![exact(b"root", value)];
+        assert_eq!(code(&e, &stale), wire::COMMIT_FENCED);
+    }
+}
+
+#[test]
+fn the_time_guard_is_judged_on_the_stores_own_clock_before_any_predicate() {
+    let e = engine();
+    let conflicting = vec![exact(b"k", b"absent-so-this-would-conflict")];
+    let mut early = candidate(1, 1, vec![put(b"k", b"v")]);
+    early.predicates = conflicting.clone();
+    early.guard = window(&e, 1000, 2000);
+    assert_eq!(code(&e, &early), wire::COMMIT_TIME_GUARD_FAILED);
+    let mut inside = candidate(2, 1, vec![put(b"k", b"v")]);
+    inside.slot = 1;
+    inside.predicates = conflicting;
+    inside.guard = window(&e, -1000, 1000);
+    // Inside the window the predicate decides.
+    assert_eq!(code(&e, &inside), wire::COMMIT_CONDITION_CONFLICT);
+    let mut after = candidate(3, 1, vec![put(b"k", b"v")]);
+    after.slot = 2;
+    after.guard = window(&e, -2000, -1000);
+    assert_eq!(code(&e, &after), wire::COMMIT_TIME_GUARD_FAILED);
+}
+
+#[test]
+fn predicates_see_the_pre_mutation_state_and_absent_means_never_written() {
+    let e = engine();
+    let mut c = candidate(1, 1, vec![put(b"k", b"1")]);
+    c.predicates = vec![absent(b"k")];
+    assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+    let mut again = candidate(2, 1, vec![put(b"k", b"2")]);
+    again.slot = 1;
+    again.predicates = vec![absent(b"k")];
+    assert_eq!(code(&e, &again), wire::COMMIT_CONDITION_CONFLICT);
+    let mut swap = candidate(3, 1, vec![put(b"k", b"3")]);
+    swap.slot = 2;
+    swap.predicates = vec![exact(b"k", b"1")];
+    assert_eq!(code(&e, &swap), wire::COMMIT_APPLIED);
+    assert_eq!(get(&e, b"k"), Some(b"3".to_vec()));
+}
+
+// ---- mutations, generations, G1 and G2 ----
+
+#[test]
+fn a_put_then_a_delete_leaves_no_key_and_an_empty_value_is_a_value() {
+    let e = engine();
+    let c = candidate(
+        1,
+        1,
+        vec![
+            put(b"a", b"x"),
+            Mutation::Delete(NS, b"a".to_vec()),
+            put(b"b", b""),
+        ],
+    );
+    assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+    assert_eq!(get(&e, b"a"), None);
+    assert_eq!(get(&e, b"b"), Some(vec![]));
+}
+
+#[test]
+fn a_range_delete_removes_exactly_the_prefix_at_the_exact_length() {
+    let e = engine();
+    let seed = candidate(
+        1,
+        1,
+        vec![
+            put(b"pre", b"0"),
+            put(b"pre1", b"1"),
+            put(b"pre22", b"2"),
+            put(b"other", b"3"),
+        ],
+    );
+    assert_eq!(code(&e, &seed), wire::COMMIT_APPLIED);
+    let mut cut = candidate(2, 1, vec![Mutation::Range(NS, b"pre".to_vec(), 4)]);
+    cut.slot = 1;
+    assert_eq!(code(&e, &cut), wire::COMMIT_APPLIED);
+    assert_eq!(get(&e, b"pre1"), None);
+    for kept in [&b"pre"[..], b"pre22", b"other"] {
+        assert!(get(&e, kept).is_some(), "{kept:?} stays");
+    }
+}
+
+#[test]
+fn each_applied_commit_bumps_the_generation_of_every_namespace_it_mutated_once() {
+    let e = engine();
+    assert_eq!(scan(&e, b"", None, 10).generation, 0);
+    let c = candidate(1, 1, vec![put(b"a", b"1"), put(b"b", b"2")]);
+    assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+    assert_eq!(
+        scan(&e, b"", None, 10).generation,
+        1,
+        "two puts, one namespace, one bump"
+    );
+    let mut other = candidate(
+        2,
+        1,
+        vec![Mutation::Put(OTHER, b"x".to_vec(), b"y".to_vec())],
+    );
+    other.slot = 1;
+    assert_eq!(code(&e, &other), wire::COMMIT_APPLIED);
+    assert_eq!(scan(&e, b"", None, 10).generation, 1, "another namespace");
+    // A conflict mutates nothing, so it bumps nothing.
+    let mut conflict = candidate(3, 1, vec![put(b"a", b"9")]);
+    conflict.slot = 2;
+    conflict.predicates = vec![absent(b"a")];
+    assert_eq!(code(&e, &conflict), wire::COMMIT_CONDITION_CONFLICT);
+    assert_eq!(scan(&e, b"", None, 10).generation, 1);
+}
+
+#[test]
+fn a_generation_condition_reads_the_named_namespaces_generation() {
+    let e = engine();
+    // Generation 0 is the absence of the record: `scan_guard(NS, 0)` is ABSENT on key NS.
+    let mut guard = candidate(
+        1,
+        1,
+        vec![Mutation::Put(OTHER, b"x".to_vec(), b"y".to_vec())],
+    );
+    guard.predicates = vec![(wire::GENERATION_NS, NS.to_vec(), None)];
+    assert_eq!(code(&e, &guard), wire::COMMIT_APPLIED);
+    assert_eq!(
+        code(&e, &candidate(2, 2, vec![put(b"a", b"1")])),
+        wire::COMMIT_APPLIED
+    );
+    // NS is now at generation 1: the same guard conflicts, and EXACT(1) holds.
+    let mut stale = candidate(
+        3,
+        1,
+        vec![Mutation::Put(OTHER, b"x".to_vec(), b"z".to_vec())],
+    );
+    stale.slot = 1;
+    stale.predicates = vec![(wire::GENERATION_NS, NS.to_vec(), None)];
+    assert_eq!(code(&e, &stale), wire::COMMIT_CONDITION_CONFLICT);
+    let mut current = candidate(
+        4,
+        1,
+        vec![Mutation::Put(OTHER, b"x".to_vec(), b"z".to_vec())],
+    );
+    current.slot = 2;
+    current.predicates = vec![(
+        wire::GENERATION_NS,
+        NS.to_vec(),
+        Some(1u64.to_le_bytes().to_vec()),
+    )];
+    assert_eq!(code(&e, &current), wire::COMMIT_APPLIED);
+}
+
+#[test]
+fn a_slot_namespace_delete_range_closes_exactly_that_writers_slot_rows() {
+    let e = engine();
+    let other_writer = [3; 16];
+    let a = candidate(1, 1, vec![put(b"a", b"1")]);
+    let mut b = candidate(2, 1, vec![put(b"b", b"2")]);
+    b.writer = other_writer;
+    assert_eq!(code(&e, &a), wire::COMMIT_APPLIED);
+    let first_b = commit(&e, &b);
+    assert_eq!(first_b.code, wire::COMMIT_APPLIED);
+    // Closure by a third writer (a self-closure is core's `admit` refusal, never the store's concern).
+    let mut close = candidate(
+        9,
+        0,
+        vec![Mutation::Range(wire::SLOT_NS, WRITER.to_vec(), 20)],
+    );
+    close.writer = [4; 16];
+    close.slot = wire::SLOT_SELF_FENCED;
+    assert_eq!(code(&e, &close), wire::COMMIT_APPLIED);
+    // The closed writer's row is gone: its old candidate evaluates fresh again. The other writer still replays.
+    let mut again = candidate(1, 1, vec![put(b"a", b"1")]);
+    again.predicates = vec![absent(b"a")];
+    assert_eq!(
+        code(&e, &again),
+        wire::COMMIT_CONDITION_CONFLICT,
+        "evaluated, not replayed"
+    );
+    let replay = commit(&e, &b);
+    assert_eq!(
+        (replay.code, replay.observed_at),
+        (wire::COMMIT_APPLIED, first_b.observed_at)
+    );
+}
+
+#[test]
+fn slot_rows_never_sit_in_the_records_home() {
+    let e = engine();
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"a", b"1")])),
+        wire::COMMIT_APPLIED
+    );
+    let page = try_scan(&e, wire::SLOT_NS, b"", None, None, 10, u64::MAX).expect("answers");
+    assert!(page.rows.is_empty());
+    let read = read_at(&e, wire::SLOT_NS, &[&WRITER[..]], unguarded()).expect("unguarded");
+    assert_eq!(read, vec![None]);
+}
+
+#[test]
+fn the_sdk_decode_refuses_the_g2_shapes_before_the_engine_writes_anything() {
+    let e = engine();
+    let shapes = [
+        Mutation::Put(wire::SLOT_NS, WRITER.to_vec(), b"x".to_vec()),
+        Mutation::Delete(wire::SLOT_NS, vec![0; 20]),
+        Mutation::Range(wire::SLOT_NS, WRITER.to_vec(), 21),
+        Mutation::Range(wire::SLOT_NS, vec![], 20),
+        Mutation::Range(wire::SLOT_NS, vec![1; 15], 20),
+        Mutation::Put(wire::GENERATION_NS, NS.to_vec(), vec![1; 8]),
+        Mutation::Delete(wire::GENERATION_NS, NS.to_vec()),
+    ];
+    for (i, m) in shapes.into_iter().enumerate() {
+        let c = candidate(i as u8 + 1, 1, vec![m]);
+        assert!(try_commit(&e, &c).is_err(), "shape {i}");
+    }
+    for key in [vec![], vec![1; 15], vec![1; 17], vec![1; 32]] {
+        let mut c = candidate(20, 1, vec![put(b"k", b"v")]);
+        c.predicates = vec![(wire::GENERATION_NS, key, None)];
+        assert!(try_commit(&e, &c).is_err());
+    }
+    assert_eq!(get(&e, b"k"), None);
+}
+
+// ---- read and scan ----
+
+#[test]
+fn a_read_names_a_value_per_address_in_order_and_the_guard_can_refuse_it() {
+    let e = engine();
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"a", b"1"), put(b"c", b"")])),
+        wire::COMMIT_APPLIED
+    );
+    let got = read_at(&e, NS, &[b"c", b"missing", b"a"], unguarded()).expect("unguarded");
+    assert_eq!(got, vec![Some(vec![]), None, Some(b"1".to_vec())]);
+    let late = wire::TimeGuard {
+        flags: wire::TIME_NOT_BEFORE,
+        _r: 0,
+        not_before: now(&e) + 3600,
+        before: 0,
+    };
+    assert_eq!(read_at(&e, NS, &[b"a"], late), None);
+}
+
+fn seed(e: &Engine, keys: &[&[u8]]) {
+    let puts = keys.iter().map(|k| put(k, k)).collect();
+    assert_eq!(code(e, &candidate(100, 1, puts)), wire::COMMIT_APPLIED);
+}
+
+#[test]
+fn scan_orders_raw_bytes_and_continues_after_an_exclusive_cursor() {
+    let e = engine();
+    seed(&e, &[b"b", b"a", b"ab", b"\xff", b"c"]);
+    let page = scan(&e, b"", None, 3);
+    assert_eq!(page.code, wire::SCAN_PAGE);
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|(k, _)| k.as_slice())
+            .collect::<Vec<_>>(),
+        vec![&b"a"[..], b"ab", b"b"]
+    );
+    assert_eq!(page.continuation, wire::SCAN_CONTINUE);
+    assert_eq!(page.next.as_deref(), Some(&b"b"[..]));
+    let tail =
+        try_scan(&e, NS, b"", Some(b"b"), Some(page.generation), 10, u64::MAX).expect("continues");
+    assert_eq!(
+        tail.rows
+            .iter()
+            .map(|(k, _)| k.as_slice())
+            .collect::<Vec<_>>(),
+        vec![&b"c"[..], b"\xff"]
+    );
+    assert_eq!((tail.continuation, tail.next), (wire::SCAN_EXHAUSTED, None));
+    let prefixed = scan(&e, b"a", None, 10);
+    assert_eq!(prefixed.rows.len(), 2);
+}
+
+#[test]
+fn a_continued_scan_whose_generation_moved_is_stale_unless_it_allows_change() {
+    let e = engine();
+    seed(&e, &[b"a", b"b"]);
+    let page = scan(&e, b"", None, 1);
+    let mut next = candidate(2, 1, vec![put(b"z", b"z")]);
+    next.slot = 1;
+    assert_eq!(code(&e, &next), wire::COMMIT_APPLIED);
+    let stale =
+        try_scan(&e, NS, b"", Some(b"a"), Some(page.generation), 10, u64::MAX).expect("answers");
+    assert_eq!(stale.code, wire::SCAN_STALE);
+    assert!(stale.rows.is_empty());
+    assert_eq!(stale.generation, page.generation + 1);
+    // A continuation with a cursor but no generation, and a zero page, are refused.
+    assert!(is_invalid(
+        &try_scan(&e, NS, b"", Some(b"a"), None, 10, u64::MAX)
+            .err()
+            .expect("refused")
+    ));
+    assert!(is_invalid(
+        &try_scan(&e, NS, b"", None, None, 0, u64::MAX)
+            .err()
+            .expect("refused")
+    ));
+    assert!(is_invalid(
+        &try_scan(&e, NS, b"", None, None, 10, 0)
+            .err()
+            .expect("refused")
+    ));
+}
+
+#[test]
+fn the_byte_budget_never_gives_a_false_exhaustion_or_an_oversized_page() {
+    let e = engine();
+    // Each row costs key + value = 2 + 2 bytes.
+    seed(&e, &[b"aa", b"bb", b"cc"]);
+    let page = try_scan(&e, NS, b"", None, None, 10, 8).expect("answers");
+    assert_eq!(page.rows.len(), 2, "two rows fit in 8 bytes");
+    assert_eq!(page.continuation, wire::SCAN_CONTINUE);
+    assert_eq!(page.next.as_deref(), Some(&b"bb"[..]));
+    let exact = try_scan(&e, NS, b"", None, None, 10, 12).expect("answers");
+    assert_eq!(
+        (exact.rows.len(), exact.continuation),
+        (3, wire::SCAN_EXHAUSTED)
+    );
+    // One row larger than the whole budget: nothing can be paged, so the scan is refused, not "exhausted".
+    assert!(is_invalid(
+        &try_scan(&e, NS, b"", None, None, 10, 3)
+            .err()
+            .expect("refused")
+    ));
+}
+
+#[test]
+fn bounded_page_selection_matches_a_full_sort_on_every_page() {
+    let e = engine();
+    let keys: Vec<Vec<u8>> = (0u8..40).map(|i| vec![b'k', i.wrapping_mul(37)]).collect();
+    let puts = keys.iter().map(|k| put(k, b"v")).collect();
+    assert_eq!(code(&e, &candidate(1, 1, puts)), wire::COMMIT_APPLIED);
+    let mut sorted = keys.clone();
+    sorted.sort();
+    for size in [1u32, 3, 7, 40, 64] {
+        let (mut seen, mut after, mut generation): (Vec<Vec<u8>>, Option<Vec<u8>>, Option<u64>) =
+            (vec![], None, None);
+        loop {
+            let page =
+                try_scan(&e, NS, b"k", after.as_deref(), generation, size, u64::MAX).expect("page");
+            generation = Some(page.generation);
+            seen.extend(page.rows.iter().map(|(k, _)| k.clone()));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, sorted, "page size {size}");
+    }
+}
+
+// ---- facts and the budget ----
+
+#[test]
+fn info_states_a_local_dataset_and_clock_answers_the_same_authority() {
+    let e = engine();
+    let info = e.info_rec();
+    assert_eq!(
+        (info.dataset, info.atomic_domain, info.clock_authority),
+        (DATASET, ATOMIC, AUTHORITY)
+    );
+    assert_eq!(info.physical_version, PHYSICAL_VERSION);
+    // `FB_EPHEMERAL` is a static fact this store does not declare, so `info` never answers DUR_EPHEMERAL.
+    assert_eq!(info.durability, wire::DUR_LOCAL);
+    let mut out = Reply::new();
+    e.clock(&DATASET, &mut out).expect("the clock answers");
+    let clock = first(&out).pod::<wire::ClockRec>().unwrap();
+    assert_eq!(clock.authority, AUTHORITY);
+    assert!(clock.observed_at > 1_700_000_000, "SQLite's own UTC");
+    let mut refused_out = Reply::new();
+    assert!(e.clock(&[1; 16], &mut refused_out).is_err());
+    assert!(e.clock(&[1; 3], &mut refused_out).is_err());
+}
+
+#[test]
+fn a_request_over_the_input_budget_is_refused_before_it_is_decoded() {
+    let small = candidate(2, 1, vec![]);
+    let tight = engine_with(encode(&small).len());
+    assert_eq!(
+        code(&tight, &small),
+        wire::COMMIT_APPLIED,
+        "exactly the budget is accepted"
+    );
+    let big = candidate(1, 1, vec![put(b"k", &[0; 200])]);
+    assert!(is_invalid(
+        &try_commit(&tight, &big).err().expect("refused")
+    ));
+}
+
+// ---- the file: identity, restart, slot growth, SQL shapes ----
+
+/// A scratch file path under the system temp directory, removed with its sidecars when dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(case: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("busbar-store-sqlite-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        Self(dir)
+    }
+    fn settings(&self) -> Settings {
+        let path = self.0.join("native.db");
+        Settings::parse(&serde_json::json!({ "db_path": path }).to_string()).expect("settings")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn counter() -> impl FnMut() -> Result<[u8; 16], String> {
+    let mut n = 0u8;
+    move || {
+        n += 1;
+        Ok([n; 16])
+    }
+}
+
+#[test]
+fn a_reopened_file_keeps_its_identity_its_records_and_its_slot_rows() {
+    let scratch = Scratch::new("restart");
+    let settings = scratch.settings();
+    let opened = {
+        let e = Engine::open(&settings, usize::MAX, &mut counter()).expect("creates");
+        let c = candidate(1, 1, vec![put(b"k", b"v")]);
+        let done = commit(&e, &c);
+        assert_eq!(done.code, wire::COMMIT_APPLIED);
+        (e.info_rec(), c, done.observed_at)
+    };
+    // The new engine's own mint would answer different identities: the file's are kept.
+    let mut other = || Ok([0xAA; 16]);
+    let e = Engine::open(&settings, usize::MAX, &mut other).expect("reopens");
+    let info = e.info_rec();
+    assert_eq!(
+        (info.dataset, info.atomic_domain, info.clock_authority),
+        (
+            opened.0.dataset,
+            opened.0.atomic_domain,
+            opened.0.clock_authority
+        )
+    );
+    assert_eq!(opened.0.dataset, [1; 16]);
+    let mut out = Reply::new();
+    let bytes = encode(&opened.1);
+    e.commit(&bytes, fp_of(&bytes), &mut out).expect("replays");
+    let replay = first(&out).pod::<wire::Committed>().unwrap();
+    assert_eq!(
+        (replay.code, replay.observed_at),
+        (wire::COMMIT_APPLIED, opened.2)
+    );
+    let mut out = Reply::new();
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: opened.0.dataset,
+            guard: unguarded(),
+        },
+    )
+    .unwrap();
+    w.put_pod_tail(
+        wire::tag::ADDRESS,
+        &wire::AddressRec { namespace: NS },
+        b"k",
+    )
+    .unwrap();
+    e.read(w.as_bytes(), &mut out).expect("reads");
+    let mut recs = Records::new(out.as_bytes());
+    recs.next_rec().unwrap().unwrap();
+    let (head, tail) = recs
+        .next_rec()
+        .unwrap()
+        .unwrap()
+        .pod_tail::<wire::ValueRec>()
+        .unwrap();
+    assert_eq!((head.found, tail), (1, &b"v"[..]));
+}
+
+#[test]
+fn an_open_creates_the_native_tables_and_the_1_5_5_barrier_and_nothing_else() {
+    let scratch = Scratch::new("tables");
+    drop(Engine::open(&scratch.settings(), usize::MAX, &mut counter()).expect("creates"));
+    let conn = rusqlite::Connection::open_with_flags(
+        scratch.0.join("native.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(names, ["meta", "records", "slots", "store_revision"]);
+    let triggers: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB '__busbar_freeze_*'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(triggers, 3, "a 1.5.5 open of this file fails at its seed");
+    let format: Vec<u8> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='physical_format'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(format, PHYSICAL_VERSION.to_le_bytes());
+}
+
+#[test]
+fn a_file_that_is_not_this_builds_schema_is_refused_and_left_alone() {
+    let scratch = Scratch::new("foreign");
+    let path = scratch.0.join("native.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE unrelated(x)").unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut counter())
+        .err()
+        .expect("refused");
+    assert_eq!(fail.code(), refused::R_VERSION);
+    assert!(fail.text().starts_with("UNKNOWN"));
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+}
+
+#[test]
+fn a_writers_slot_rows_are_bounded_by_its_slots_not_its_commits() {
+    // LR-118: one row per (writer, slot), however many commits cycle through the slots.
+    const PEAK: u32 = 8;
+    let scratch = Scratch::new("growth");
+    let e = Engine::open(&scratch.settings(), usize::MAX, &mut counter()).expect("creates");
+    for n in 1..=400u64 {
+        let mut c = candidate((n % 200) as u8, n, vec![put(b"k", &n.to_le_bytes())]);
+        c.slot = (n % u64::from(PEAK)) as u32;
+        c.seq = n;
+        assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+    }
+    let rows = |writer: [u8; 16]| -> i64 {
+        let conn = rusqlite::Connection::open_with_flags(
+            scratch.0.join("native.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM slots WHERE writer=?1",
+            [writer.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(rows(WRITER), i64::from(PEAK));
+    let mut close = candidate(
+        250,
+        0,
+        vec![Mutation::Range(wire::SLOT_NS, WRITER.to_vec(), 20)],
+    );
+    close.writer = [4; 16];
+    close.slot = wire::SLOT_SELF_FENCED;
+    assert_eq!(code(&e, &close), wire::COMMIT_APPLIED);
+    assert_eq!(rows(WRITER), 0, "a closure deletes the writer's rows");
+}
+
+#[test]
+fn the_slot_extremes_the_wire_admits_are_stored_exactly() {
+    let e = engine();
+    let mut c = candidate(1, u64::MAX, vec![put(b"k", b"v")]);
+    c.slot = wire::MAX_SLOTS - 1;
+    assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+    // A u64 sequence lives in SQLite's signed INTEGER bit for bit: the replay, an earlier send and a rival all judge right.
+    assert_eq!(code(&e, &c), wire::COMMIT_APPLIED, "replay");
+    let mut earlier = candidate(2, u64::MAX - 1, vec![put(b"k", b"w")]);
+    earlier.slot = wire::MAX_SLOTS - 1;
+    assert_eq!(code(&e, &earlier), wire::COMMIT_STALE);
+    let mut rival = candidate(3, u64::MAX, vec![put(b"k", b"x")]);
+    rival.slot = wire::MAX_SLOTS - 1;
+    assert_eq!(code(&e, &rival), wire::COMMIT_OPID_CONFLICT);
+}
+
+#[test]
+fn both_scan_statements_seek_the_primary_key_without_a_sort() {
+    // WASTE-STORES W14.
+    let e = engine();
+    let c = e.connection();
+    for statement in [crate::engine::SCAN_FROM, crate::engine::SCAN_AFTER] {
+        let mut st = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap();
+        let detail: Vec<String> = st
+            .query_map(rusqlite::params![NS.as_slice(), b"k".as_slice()], |r| {
+                r.get(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            detail,
+            ["SEARCH records USING PRIMARY KEY (namespace=? AND key>?)"],
+            "{statement}"
+        );
+    }
+}
+
+#[test]
+fn warm_operations_compile_no_statements() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let e = engine();
+    let compiles = Arc::new(AtomicUsize::new(0));
+    {
+        let counter = Arc::clone(&compiles);
+        let mut c = e.connection();
+        c.authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            rusqlite::hooks::Authorization::Allow
+        }))
+        .unwrap();
+    }
+    let round = |op: u8| {
+        let key = [op; 4];
+        let mut c = candidate(
+            op,
+            u64::from(op),
+            vec![
+                put(&key, b"v"),
+                Mutation::Delete(NS, b"gone".to_vec()),
+                Mutation::Range(NS, b"range".to_vec(), 6),
+            ],
+        );
+        c.predicates = vec![absent(&key)];
+        assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
+        assert_eq!(get(&e, &key), Some(b"v".to_vec()));
+        // First page (SCAN_FROM), then a second page after a key (SCAN_AFTER).
+        let page = scan(&e, b"", None, 1);
+        try_scan(&e, NS, b"", Some(&key), Some(page.generation), 1, u64::MAX).expect("page");
+        now(&e);
+    };
+    round(2);
+    compiles.store(0, Ordering::Relaxed);
+    for op in 3..103 {
+        round(op);
+    }
+    assert_eq!(
+        compiles.load(Ordering::Relaxed),
+        0,
+        "100 warm rounds (commit, read, two scan pages, clock) must compile no statement"
+    );
+}
+
+// The scan used to filter with `substr(key,1,len(prefix))=prefix AND (after IS NULL OR key>after)`. It now seeks
+// `key>=prefix` and stops at the first key outside the prefix. Pin every page shape against the former SQL over
+// boundary keys (empty, 0x00/0xFF runs, prefix itself, neighbours).
+#[test]
+fn scan_seek_matches_the_former_substr_filter() {
+    let e = engine();
+    let keys: Vec<&[u8]> = vec![
+        b"",
+        b"\0",
+        b"\0\0",
+        b"\0\xff",
+        b"a",
+        b"a\0",
+        b"ab",
+        b"abc",
+        b"abd",
+        b"ac",
+        b"b",
+        b"\xfe",
+        b"\xfe\xff",
+        b"\xff",
+        b"\xff\0",
+        b"\xff\xff",
+        b"\xff\xff\xff",
+    ];
+    {
+        let c = e.connection();
+        for (i, k) in keys.iter().enumerate() {
+            c.execute(
+                "INSERT INTO records VALUES(?1,?2,?3)",
+                rusqlite::params![NS.as_slice(), k, [i as u8; 3].as_slice()],
+            )
+            .unwrap();
+        }
+        // A neighbouring namespace must never leak into the scanned one.
+        c.execute(
+            "INSERT INTO records VALUES(?1,?2,?3)",
+            rusqlite::params![[10u8; 16].as_slice(), b"a".as_slice(), b"other".as_slice()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO records VALUES(?1,?2,?3)",
+            rusqlite::params![
+                [8u8; 16].as_slice(),
+                b"\xff".as_slice(),
+                b"other".as_slice()
+            ],
+        )
+        .unwrap();
+    }
+    let former = |prefix: &[u8], after: Option<&[u8]>| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let c = e.connection();
+        let mut st = c
+            .prepare("SELECT key,value FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND (?4 IS NULL OR key>?4) ORDER BY key")
+            .unwrap();
+        st.query_map(
+            rusqlite::params![NS.as_slice(), prefix.len() as i64, prefix, after],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let mut prefixes: Vec<&[u8]> = keys.clone();
+    prefixes.extend([b"\0\x01".as_slice(), b"abz", b"\xff\xff\xff\xff", b"z"]);
+    let mut afters: Vec<Option<&[u8]>> = vec![None];
+    afters.extend(prefixes.iter().map(|k| Some(*k)));
+    for prefix in &prefixes {
+        for after in &afters {
+            let want = former(prefix, *after);
+            for max_rows in 1..=want.len() + 1 {
+                let flags = wire::SCAN_FLAG_ALLOW_CHANGE
+                    | if after.is_some() {
+                        wire::SCAN_FLAG_AFTER
+                    } else {
+                        0
+                    };
+                let mut w = Reply::new();
+                w.put_pod(
+                    wire::tag::SCAN_HEAD,
+                    &wire::ScanHead {
+                        dataset: DATASET,
+                        namespace: NS,
+                        flags,
+                        max_rows: max_rows as u32,
+                        generation: 0,
+                        max_bytes: 1 << 20,
+                    },
+                )
+                .unwrap();
+                w.put(wire::tag::SCAN_PREFIX, prefix).unwrap();
+                if let Some(after) = after {
+                    w.put(wire::tag::SCAN_AFTER, after).unwrap();
+                }
+                let mut out = Reply::new();
+                e.scan(w.as_bytes(), &mut out).expect("the scan answers");
+                let mut recs = Records::new(out.as_bytes());
+                recs.next_rec().unwrap().unwrap();
+                let (mut got, mut next) = (vec![], None);
+                while let Some(rec) = recs.next_rec() {
+                    let rec = rec.unwrap();
+                    if rec.tag == wire::tag::ROW {
+                        let (head, tail) = rec.pod_tail::<wire::RowRec>().unwrap();
+                        let (k, v) = tail.split_at(head.key_len as usize);
+                        got.push((k.to_vec(), v.to_vec()));
+                    } else {
+                        next = Some(rec.body.to_vec());
+                    }
+                }
+                let n = want.len().min(max_rows);
+                assert_eq!(got, want[..n], "prefix {prefix:?} after {after:?}");
+                assert_eq!(
+                    next,
+                    (want.len() > max_rows).then(|| want[n - 1].0.clone()),
+                    "prefix {prefix:?} after {after:?} max {max_rows}"
+                );
+            }
+        }
+    }
+}
+
+// Range deletes add the bounds `[prefix, successor)` to the former `substr`/`length` filter. Pin the deleted set
+// against the former statement over boundary prefixes and lengths.
+#[test]
+fn bounded_range_delete_matches_the_former_filter() {
+    let e = engine();
+    let keys: Vec<Vec<u8>> = [
+        &b""[..],
+        b"\0",
+        b"\0\0",
+        b"\0\xff",
+        b"a",
+        b"a\0",
+        b"a\xff",
+        b"a\xff\xff",
+        b"ab",
+        b"abc",
+        b"b",
+        b"b\0",
+        b"\xfe\xff",
+        b"\xff",
+        b"\xff\0",
+        b"\xff\xff",
+        b"\xff\xff\xff",
+    ]
+    .iter()
+    .map(|k| k.to_vec())
+    .chain(std::iter::once(vec![b'p'; 70]))
+    .chain(std::iter::once([vec![b'p'; 64], vec![0xff; 6]].concat()))
+    .chain(std::iter::once([vec![b'p'; 63], vec![b'q'; 7]].concat()))
+    .collect();
+    let mut prefixes = keys.clone();
+    prefixes.extend([
+        vec![b'p'; 64],
+        vec![b'p'; 65],
+        [vec![b'p'; 63], vec![0xff]].concat(),
+    ]);
+    let mut c = e.connection();
+    for k in &keys {
+        for ns in [NS, [10; 16]] {
+            c.execute(
+                "INSERT INTO records VALUES(?1,?2,?3)",
+                rusqlite::params![ns.as_slice(), k, b"v".as_slice()],
+            )
+            .unwrap();
+        }
+    }
+    let remaining = |c: &rusqlite::Connection| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut st = c
+            .prepare("SELECT namespace,key FROM records ORDER BY namespace,key")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for prefix in &prefixes {
+        for length in 0..72i64 {
+            let tx = c.transaction().unwrap();
+            let n = tx
+                .execute(
+                    "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4",
+                    rusqlite::params![NS.as_slice(), prefix.len() as i64, prefix, length],
+                )
+                .unwrap();
+            let want = remaining(&tx);
+            tx.rollback().unwrap();
+            let tx = c.transaction().unwrap();
+            assert_eq!(
+                crate::engine::delete_range(&tx, NS, prefix, length).unwrap(),
+                n
+            );
+            assert_eq!(remaining(&tx), want, "prefix {prefix:?} length {length}");
+            tx.rollback().unwrap();
+        }
+    }
+}

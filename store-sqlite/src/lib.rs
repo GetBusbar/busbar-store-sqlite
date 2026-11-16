@@ -23,5 +23,11 @@ mod source_interpretation;
 // Owner-controlled source paths are consumed only by the assembled application tests.
 
 #[cfg(test)]
+#[path = "tests/engine_tests.rs"]
+mod engine_tests;
+#[cfg(test)]
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
+#[cfg(test)]
+#[path = "tests/settings_tests.rs"]
+mod settings_tests;
