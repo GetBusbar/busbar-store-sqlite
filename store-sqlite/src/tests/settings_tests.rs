@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The settings bag rule (`settle`, what `open` and `check` run) and the D_SCHEMA that must cover every shape it
+//! accepts (IF §7.2 round 31: an older bag included).
+
+use crate::door::SETTINGS_SCHEMA;
+use crate::settings::{settle, Settled, MAX_BUSY_MS};
+
+fn canonical(settled: &Settled) -> serde_json::Value {
+    serde_json::from_slice(settled.canonical.as_ref().expect("a converted bag")).expect("JSON")
+}
+
+#[test]
+fn settings_keep_what_155_used_and_drop_every_other_key_with_one_line_each() {
+    let bag = br#"{"db_path":"x.db","busy_timeout_ms":731,"license_key":{"env":"SQLITE_LICENSE_SENTINEL"},"input_budget_bytes":4096,"future":[1,{"nested":true}]}"#;
+    let settled = settle(bag).expect("a 1.5.5 bag converts");
+    assert_eq!(
+        canonical(&settled),
+        serde_json::json!({"db_path": "x.db", "busy_timeout_ms": 731, "input_budget_bytes": 4096})
+    );
+    assert_eq!(settled.budget, 4096);
+    assert_eq!(settled.lines.len(), 2, "{:?}", settled.lines);
+    for key in ["license_key", "future"] {
+        assert_eq!(
+            settled.lines.iter().filter(|l| l.contains(key)).count(),
+            1,
+            "one line names `{key}`: {:?}",
+            settled.lines
+        );
+    }
+    assert!(settled.lines.iter().all(|l| !l.contains("SENTINEL")));
+    // The converted bag converts to itself, with nothing to report.
+    let again = settle(&serde_json::to_vec(&canonical(&settled)).unwrap()).expect("accepted");
+    assert_eq!(again.canonical, None);
+    assert!(again.lines.is_empty());
+}
+
+#[test]
+fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
+    // C2 (v)'s corpus as `busy_timeout_ms`: kept exactly when the typed reading is a u64 (v1.0.6 `lib.rs:35-72`: an
+    // integer >= 0, any size), clamped to MAX_BUSY_MS with one report line; anything else is dropped with one line
+    // (1.5.5 used its default).
+    for (token, kept) in [
+        ("5000", Some("5000")),
+        ("0", Some("0")),
+        ("30000", Some("30000")),
+        ("30001", Some("30000")),
+        ("2147483648", Some("30000")),
+        ("18446744073709551615", Some("30000")),
+        ("-1", None),
+        ("-0", None),
+        ("5000.0", None),
+        ("5e3", None),
+        ("\"5000\"", None),
+    ] {
+        let bytes = format!(r#"{{"db_path":"x.db","busy_timeout_ms":{token}}}"#);
+        let settled = settle(bytes.as_bytes()).expect("converts");
+        let expected = match kept {
+            Some(n) => format!(r#"{{"db_path":"x.db","busy_timeout_ms":{n}}}"#),
+            None => r#"{"db_path":"x.db"}"#.to_owned(),
+        };
+        let lines = usize::from(kept.is_none_or(|n| n == MAX_BUSY_MS.to_string()));
+        match settled.canonical.as_ref() {
+            Some(bag) => {
+                let want: serde_json::Value = serde_json::from_str(&expected).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(bag).unwrap(),
+                    want,
+                    "busy_timeout_ms = {token}"
+                );
+            }
+            None => assert_eq!(lines, 0, "{token}"),
+        }
+        assert_eq!(settled.lines.len(), lines, "{token}: {:?}", settled.lines);
+        assert!(settled.lines.iter().all(|l| l.contains("busy_timeout_ms")));
+    }
+}
+
+#[test]
+fn a_canonical_bag_answers_nothing_and_a_bad_kept_setting_is_refused_as_config() {
+    for bag in [
+        &b""[..],
+        b" \n",
+        b"null",
+        b"{}",
+        br#"{"db_path":":memory:","busy_timeout_ms":null}"#,
+        br#"{"input_budget_bytes":4096}"#,
+    ] {
+        let settled = settle(bag).expect("accepted");
+        assert_eq!(settled.canonical, None, "{}", String::from_utf8_lossy(bag));
+        assert!(settled.lines.is_empty());
+    }
+    for bag in [
+        &br#"{"db_path":" "}"#[..],
+        br#"{"db_path":1}"#,
+        br#"{"input_budget_bytes":0}"#,
+        br#"{"input_budget_bytes":"1"}"#,
+        b"[]",
+        b"{",
+    ] {
+        let fail = settle(bag).err().expect("refused");
+        assert_eq!(
+            fail.code(),
+            busbar_plugin_abi::fail::refused::R_CONFIG,
+            "{}",
+            String::from_utf8_lossy(bag)
+        );
+    }
+}
+
+#[test]
+fn the_schema_and_open_agree_on_every_bag() {
+    let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).expect("schema JSON");
+    let validator = jsonschema::validator_for(&schema).expect("a valid settings schema");
+    let cases: &[(&str, bool)] = &[
+        (r#"{}"#, true),
+        (r#"null"#, true),
+        (r#"{"db_path":null,"busy_timeout_ms":null}"#, true),
+        (
+            r#"{"db_path":":memory:","busy_timeout_ms":0,"input_budget_bytes":1024}"#,
+            true,
+        ),
+        (r#"{"busy_timeout_ms":30000}"#, true),
+        (r#"{"db_path":" "}"#, false),
+        (r#"{"db_path":1}"#, false),
+        (r#"{"busy_timeout_ms":-1}"#, false),
+        (r#"{"busy_timeout_ms":30001}"#, false),
+        (r#"{"input_budget_bytes":0}"#, false),
+        (r#"[]"#, false),
+    ];
+    for &(text, accepted) in cases {
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(validator.is_valid(&value), accepted, "schema: {text}");
+        // `settle` converts a bag the schema refuses only where 1.5.x accepted it (a larger or fractional
+        // busy_timeout_ms is clamped or dropped); the bag shapes above that it refuses are refused by both.
+        if !text.contains("busy_timeout_ms\":-1") && !text.contains("30001") {
+            assert_eq!(settle(text.as_bytes()).is_ok(), accepted, "open: {text}");
+        }
+    }
+    // A 1.5.x bag with other keys is the shape `open` accepts and the schema also covers (round 31).
+    let old: serde_json::Value =
+        serde_json::from_str(r#"{"license_key":{"env":"X"},"other":1}"#).unwrap();
+    assert!(validator.is_valid(&old));
+    assert!(settle(br#"{"license_key":{"env":"X"},"other":1}"#).is_ok());
+}

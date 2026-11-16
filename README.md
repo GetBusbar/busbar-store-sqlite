@@ -48,16 +48,21 @@ store-clock observations. Identity, accounting, retention and token policy belon
 to core. SQLite uses a local host clock; sharing a file across hosts with independent
 clocks is unsupported.
 
-Normal startup inspects SQLite before ordinary opening. Supported historical
-schemas upgrade automatically through Busbar's migration library. SQLite drains
-preceding writers and installs persistent write guards on the retained original
-tables before exposing bounded source pages and an inactive target. Interrupted
-upgrades resume the same durable identities; unknown formats remain closed.
-No export command or manual fencing file is required.
+The store converts itself when it opens (there is no separate migrate step). `open` settles the settings
+bag first: a 1.5.5 bag keeps `db_path` and a whole-number `busy_timeout_ms` (clamped to 30,000 ms, with a
+log line), keeps `input_budget_bytes`, and drops every other key with one log line naming it; the canonical
+bag is stated back to core, and a canonical bag is a fixed point. It then reads one marker in the file: a
+current file is opened with nothing written. A busbar 1.5.5 file is converted in place in one exclusive
+transaction (its rows become R0 rows under the import namespace for core to read, the 1.5.5 tables are kept
+as `busbar155_*`, and a stub makes a 1.5.5 open fail), after the host's recoverable-credential gate admits
+it. A file written by a newer build is refused (`NEWER`), a pre-release 1.6 file (physical format 1 or 2) is
+refused with the receipt-era explanation, another SQLite file is refused as unknown, and a live 1.5.5 process
+holding the file is refused (`LIVE_WRITER`); nothing is written in any refusal.
 
-The logic crate exposes `v4::door`, shared by linked installations and the thin
-`store-sqlite-plugin` cdylib's `busbar_plugin_door` export. There is no typed
-backend business API.
+The logic crate exports `PLUGIN` (from `plugin!`), shared by linked installations and the thin
+`store-sqlite-plugin` cdylib, which exports it as the one symbol `busbar_plugin` (`export!`, behind the
+`dropped-in` feature). The store declares `F_BLOCKING_FILE` (core runs every entry on its store lane) and
+never needs the host for I/O. There is no typed backend business API.
 
 ## Config
 
