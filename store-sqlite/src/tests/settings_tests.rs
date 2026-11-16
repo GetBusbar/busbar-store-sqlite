@@ -144,3 +144,22 @@ fn the_schema_and_open_agree_on_every_bag() {
     assert!(validator.is_valid(&old));
     assert!(settle(br#"{"license_key":{"env":"X"},"other":1}"#).is_ok());
 }
+
+/// TRANSPORT-SECURITY-POLICY §5 and §8 sqlite P arm: the store is a local file, so `check` declares no
+/// endpoint and the store carries no transport rule, loopback test or acceptance key of its own. Core
+/// therefore never has a TLS verdict to give for it. The `Endpoints` writer cannot be built outside the ABI
+/// crate, so this reads the one source that could state one.
+#[test]
+fn check_declares_no_endpoint_and_the_store_has_no_transport_rule() {
+    let door = include_str!("../door.rs");
+    assert!(
+        !door.contains("ends.open(") && !door.contains("ends.fetch("),
+        "store-sqlite dials nothing, so it declares no ENDPOINT"
+    );
+    for word in ["loopback", "insecure_transport", "sslmode", "TLS_"] {
+        assert!(
+            !door.contains(word),
+            "the store has no transport rule: {word}"
+        );
+    }
+}
