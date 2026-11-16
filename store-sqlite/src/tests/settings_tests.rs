@@ -144,3 +144,10 @@ fn the_schema_and_open_agree_on_every_bag() {
     assert!(validator.is_valid(&old));
     assert!(settle(br#"{"license_key":{"env":"X"},"other":1}"#).is_ok());
 }
+
+#[test]
+fn the_busy_timeout_ceiling_stays_under_cores_30_s_store_call_budget() {
+    // Core applies one 30 s deadline to store commits and bootstrap (submit_watched); a lock wait that reaches it is a
+    // watchdog quarantine, not a plugin answer. The ceiling leaves room for more than one busy wait plus an fsync.
+    assert!(MAX_BUSY_MS < 30_000, "MAX_BUSY_MS = {MAX_BUSY_MS}");
+}
