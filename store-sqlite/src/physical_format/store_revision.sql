@@ -1,0 +1,4 @@
+CREATE TABLE store_revision (
+    id INTEGER NOT NULL PRIMARY KEY CHECK (id = 0),
+    revision INTEGER NOT NULL DEFAULT 0
+) STRICT
