@@ -60,7 +60,9 @@ fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
             Some(n) => format!(r#"{{"db_path":"x.db","busy_timeout_ms":{n}}}"#),
             None => r#"{"db_path":"x.db"}"#.to_owned(),
         };
-        let lines = usize::from(kept.is_none_or(|n| n == MAX_BUSY_MS.to_string()));
+        // One line when the value is dropped or clamped (kept differs from the token); a value at the ceiling
+        // itself (`settle` keeps 0..=MAX_BUSY_MS as written) is canonical and answers none.
+        let lines = usize::from(kept.is_none_or(|n| n != token));
         match settled.canonical.as_ref() {
             Some(bag) => {
                 let want: serde_json::Value = serde_json::from_str(&expected).unwrap();

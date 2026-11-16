@@ -25,12 +25,8 @@ fn engine() -> Engine {
 }
 
 fn engine_with(budget: usize) -> Engine {
-    let mut ids = [DATASET, ATOMIC, AUTHORITY].into_iter();
     let settings = Settings::parse(r#"{"db_path":":memory:"}"#).expect("settings");
-    Engine::open(&settings, budget, &mut || {
-        ids.next().ok_or("no identity".to_owned())
-    })
-    .expect("opens")
+    Engine::open(&settings, budget, &mut identities()).expect("opens")
 }
 
 /// A condition: (namespace, key, expected). `None` = ABSENT.
@@ -932,12 +928,11 @@ impl Drop for Scratch {
     }
 }
 
-fn counter() -> impl FnMut() -> Result<[u8; 16], String> {
-    let mut n = 0u8;
-    move || {
-        n += 1;
-        Ok([n; 16])
-    }
+/// The mint a new file draws its three identities from: the constants above, so every candidate the helpers
+/// build (DATASET) binds to it and every answer names AUTHORITY, whether the file is in memory or on disk.
+fn identities() -> impl FnMut() -> Result<[u8; 16], String> {
+    let mut ids = [DATASET, ATOMIC, AUTHORITY].into_iter();
+    move || ids.next().ok_or("no identity".to_owned())
 }
 
 #[test]
@@ -945,7 +940,7 @@ fn a_reopened_file_keeps_its_identity_its_records_and_its_slot_rows() {
     let scratch = Scratch::new("restart");
     let settings = scratch.settings();
     let opened = {
-        let e = Engine::open(&settings, usize::MAX, &mut counter()).expect("creates");
+        let e = Engine::open(&settings, usize::MAX, &mut identities()).expect("creates");
         let c = candidate(1, 1, vec![put(b"k", b"v")]);
         let done = commit(&e, &c);
         assert_eq!(done.code, wire::COMMIT_APPLIED);
@@ -963,7 +958,7 @@ fn a_reopened_file_keeps_its_identity_its_records_and_its_slot_rows() {
             opened.0.clock_authority
         )
     );
-    assert_eq!(opened.0.dataset, [1; 16]);
+    assert_eq!(opened.0.dataset, DATASET);
     let mut out = Reply::new();
     let bytes = encode(&opened.1);
     e.commit(&bytes, fp_of(&bytes), &mut out).expect("replays");
@@ -1003,7 +998,7 @@ fn a_reopened_file_keeps_its_identity_its_records_and_its_slot_rows() {
 #[test]
 fn an_open_creates_the_native_tables_and_the_1_5_5_barrier_and_nothing_else() {
     let scratch = Scratch::new("tables");
-    drop(Engine::open(&scratch.settings(), usize::MAX, &mut counter()).expect("creates"));
+    drop(Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect("creates"));
     let conn = rusqlite::Connection::open_with_flags(
         scratch.0.join("native.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -1044,7 +1039,7 @@ fn a_file_that_is_not_this_builds_schema_is_refused_and_left_alone() {
         c.execute_batch("CREATE TABLE unrelated(x)").unwrap();
     }
     let before = std::fs::read(&path).unwrap();
-    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut counter())
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
         .err()
         .expect("refused");
     assert_eq!(fail.code(), refused::R_VERSION);
@@ -1057,7 +1052,7 @@ fn a_writers_slot_rows_are_bounded_by_its_slots_not_its_commits() {
     // LR-118: one row per (writer, slot), however many commits cycle through the slots.
     const PEAK: u32 = 8;
     let scratch = Scratch::new("growth");
-    let e = Engine::open(&scratch.settings(), usize::MAX, &mut counter()).expect("creates");
+    let e = Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect("creates");
     for n in 1..=400u64 {
         let mut c = candidate((n % 200) as u8, n, vec![put(b"k", &n.to_le_bytes())]);
         c.slot = (n % u64::from(PEAK)) as u32;
