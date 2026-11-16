@@ -116,9 +116,9 @@ fn json_type(v: &serde_json::Value) -> &'static str {
     }
 }
 
-/// The largest busy timeout this store honors, in ms (IF §10.6: a blocking entry sits inside its 60 s ceiling).
+/// The largest busy timeout this store honors, in ms: under core's 30 s store call budget (submit_watched), with room for more than one busy wait plus an fsync.
 /// 1.5.x accepted up to 2^31 ms; `settle` clamps an older bag to this and says so.
-pub(crate) const MAX_BUSY_MS: u64 = 30_000;
+pub(crate) const MAX_BUSY_MS: u64 = 25_000;
 
 /// What `open` learned from the bag.
 #[derive(Debug, PartialEq, Eq)]
