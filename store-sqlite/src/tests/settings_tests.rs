@@ -134,7 +134,7 @@ fn the_schema_and_open_agree_on_every_bag() {
         assert_eq!(validator.is_valid(&value), accepted, "schema: {text}");
         // `settle` converts a bag the schema refuses only where 1.5.x accepted it (a larger or fractional
         // busy_timeout_ms is clamped or dropped); the bag shapes above that it refuses are refused by both.
-        if !text.contains("busy_timeout_ms\":-1") && !text.contains("30001") {
+        if !text.contains("busy_timeout_ms\":-1") && !text.contains("25001") {
             assert_eq!(settle(text.as_bytes()).is_ok(), accepted, "open: {text}");
         }
     }
