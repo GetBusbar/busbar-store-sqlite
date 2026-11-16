@@ -151,3 +151,22 @@ fn the_busy_timeout_ceiling_stays_under_cores_30_s_store_call_budget() {
     // watchdog quarantine, not a plugin answer. The ceiling leaves room for more than one busy wait plus an fsync.
     assert!(MAX_BUSY_MS < 30_000, "MAX_BUSY_MS = {MAX_BUSY_MS}");
 }
+
+/// TRANSPORT-SECURITY-POLICY §5 and §8 sqlite P arm: the store is a local file, so `check` declares no
+/// endpoint and the store carries no transport rule, loopback test or acceptance key of its own. Core
+/// therefore never has a TLS verdict to give for it. The `Endpoints` writer cannot be built outside the ABI
+/// crate, so this reads the one source that could state one.
+#[test]
+fn check_declares_no_endpoint_and_the_store_has_no_transport_rule() {
+    let door = include_str!("../door.rs");
+    assert!(
+        !door.contains("ends.open(") && !door.contains("ends.fetch("),
+        "store-sqlite dials nothing, so it declares no ENDPOINT"
+    );
+    for word in ["loopback", "insecure_transport", "sslmode", "TLS_"] {
+        assert!(
+            !door.contains(word),
+            "the store has no transport rule: {word}"
+        );
+    }
+}
