@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! MIGRATE-ON-BOOT §A9 item 6 (P1), store-sqlite: the settings bag rule and the 1.5.5 data step.
+//! MIGRATE-ON-BOOT §A9 item 6 (P1), store-sqlite: the 1.5.5 data step (the settings bag rule is in `settings_tests.rs`).
 //! Every 1.5.5 file here is a copy of a store the pinned v1.0.6 plugin wrote through its own write
 //! path (`tests/fixtures/v6-release-1.0.6.db`, and the recorded 1.5.5 capture
 //! `tests/fixtures/1.5.5/governance.db`, MANIFEST.tsv); a test edits a copy only to plant the
 //! state it names.
 
-use crate::migrate::{run, Arm, Hooks, Migration, STEPS};
-use busbar_contract::abi::sdk::migrate::{Migrate, Migrated};
-use busbar_contract::abi::sdk::store::cells::{self, table, Cell, IMPORT_NS};
+use crate::cells::{self, table, Cell};
+use crate::migrate::{run, Arm, Env, Hooks, STEPS};
+use crate::schema::RECEIPT_ERA_REFUSAL;
+use busbar_plugin_abi::store::IMPORT_NS;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,39 @@ fn quick() -> Hooks<'static> {
         pause: Duration::from_millis(50),
         ..Hooks::NONE
     }
+}
+
+/// The SUMMARY row: 2 versions, 3 counters for each of the 7 tables, `headless_cells`, `ignored` and the digest.
+const SUMMARY_CELLS: usize = 2 + 3 * table::LAST as usize + 3;
+
+/// `run` with the host services a test has: identities that count up, and a deterministic stand-in for the host's
+/// SHA-256 chain.
+fn go(
+    path: &str,
+    gate: &mut dyn FnMut(u64) -> Result<(), String>,
+    hooks: &Hooks<'_>,
+) -> Result<Arm, String> {
+    let mut n = 0u8;
+    let mut mint = || {
+        n += 1;
+        Ok([n; 16])
+    };
+    let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| {
+        let mut out = *prev;
+        for (i, b) in key.iter().chain(value).enumerate() {
+            out[i % 32] = out[i % 32].wrapping_mul(31).wrapping_add(*b);
+        }
+        Ok(out)
+    };
+    run(
+        path,
+        &mut Env {
+            gate,
+            mint: &mut mint,
+            chain: &mut chain,
+        },
+        hooks,
+    )
 }
 
 fn admit(n: u64) -> Result<(), String> {
@@ -134,7 +168,7 @@ fn import(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     c.prepare("SELECT key,value FROM records WHERE namespace=?1 ORDER BY key")
         .unwrap()
-        .query_map([IMPORT_NS.0.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map([IMPORT_NS.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap()
@@ -154,14 +188,14 @@ fn summary(rows: &[(Vec<u8>, Vec<u8>)]) -> ([(i64, i64); 8], i64, i64) {
         .find(|(key, _)| key.as_slice() == [table::SUMMARY])
         .expect("a SUMMARY row");
     let cells = cells::decode(value).unwrap();
-    assert_eq!(cells.len(), cells::SUMMARY_CELLS);
+    assert_eq!(cells.len(), SUMMARY_CELLS);
     let mut tags = [(0, 0); 8];
     for (tag, counts) in tags.iter_mut().enumerate().skip(1) {
         let at = 2 + 3 * (tag - 1);
         *counts = (int(&cells[at]), int(&cells[at + 1]));
         assert_eq!(int(&cells[at + 2]), 0, "consumed starts at 0");
     }
-    assert!(matches!(cells[cells::SUMMARY_CELLS - 1], Cell::Blob(d) if d.len() == 32));
+    assert!(matches!(cells[SUMMARY_CELLS - 1], Cell::Blob(d) if d.len() == 32));
     (tags, int(&cells[0]), int(&cells[1]))
 }
 
@@ -192,89 +226,7 @@ fn open_as_155(path: &Path) -> rusqlite::Result<()> {
     ran
 }
 
-// --- Settings: the bag rule (§A5 settings; red (1), and the C2 (v) corpus as P1's red) ---
-
-#[test]
-fn settings_keep_what_155_used_and_drop_every_other_key_with_one_line_each() {
-    let bag = serde_json::json!({
-        "db_path": {"env": "SQLITE_DB_SENTINEL"},
-        "busy_timeout_ms": 731,
-        "license_key": {"env": "SQLITE_LICENSE_SENTINEL"},
-        "input_budget_bytes": 4096,
-        "future": [1, {"nested": true}],
-    });
-    let answer = Migration::migrate(bag, "1.5.5");
-    let expected =
-        serde_json::json!({"db_path": {"env": "SQLITE_DB_SENTINEL"}, "busy_timeout_ms": 731});
-    assert_eq!(
-        answer,
-        Migrated::new(expected.clone(), answer.report.clone(), Vec::new())
-    );
-    assert_eq!(answer.report.len(), 3, "{:?}", answer.report);
-    for key in ["license_key", "input_budget_bytes", "future"] {
-        assert_eq!(
-            answer.report.iter().filter(|l| l.contains(key)).count(),
-            1,
-            "one line names `{key}`: {:?}",
-            answer.report
-        );
-    }
-    assert!(answer.report.iter().all(|l| !l.contains("SENTINEL")));
-    assert!(answer.needs.is_empty());
-    // A converted bag converts to itself, with nothing to report.
-    assert_eq!(
-        Migration::migrate(expected.clone(), "1.5.5"),
-        Migrated::unchanged(expected)
-    );
-    // A current bag is echoed as it is, keys 1.5.5 never had included.
-    let current = serde_json::json!({"db_path": "x.db", "input_budget_bytes": 4096});
-    assert_eq!(
-        Migration::migrate(current.clone(), "1.6.0"),
-        Migrated::unchanged(current)
-    );
-}
-
-#[test]
-fn busy_timeout_follows_the_typed_reading_and_clamps_at_i32_max() {
-    // C2 (v)'s corpus as `busy_timeout_ms`: kept exactly when the typed reading is a u64 (v1.0.6
-    // `lib.rs:35-72`: an integer >= 0, any size), clamped to i32::MAX with one report line;
-    // anything else is dropped with one report line (1.5.5 used its default).
-    for (token, kept) in [
-        ("5000", Some("5000")),
-        ("0", Some("0")),
-        ("-1", None),
-        ("-0", None),
-        ("5000.0", None),
-        ("5e3", None),
-        ("\"5000\"", None),
-        ("null", None),
-        ("18446744073709551615", Some("2147483647")),
-        ("18446744073709551616", None),
-        ("1e400", None),
-    ] {
-        let bytes = format!(r#"{{"db_path":"x.db","busy_timeout_ms":{token}}}"#);
-        let Ok(reading) = busbar_contract::abi::sdk::life::settings_value(bytes.as_bytes()) else {
-            // No typed reading: the boot refuses the bag before any plugin sees it.
-            assert_eq!(token, "1e400");
-            continue;
-        };
-        let answer = Migration::migrate(reading, "1.5.5");
-        let expected = match kept {
-            Some(n) => format!(r#"{{"db_path":"x.db","busy_timeout_ms":{n}}}"#),
-            None => r#"{"db_path":"x.db"}"#.to_owned(),
-        };
-        let expected =
-            busbar_contract::abi::sdk::life::settings_value(expected.as_bytes()).unwrap();
-        assert_eq!(
-            answer,
-            Migrated::new(expected, answer.report.clone(), Vec::new()),
-            "busy_timeout_ms = {token}"
-        );
-        let lines = usize::from(kept.is_none_or(|n| n == "2147483647"));
-        assert_eq!(answer.report.len(), lines, "{token}: {:?}", answer.report);
-        assert!(answer.report.iter().all(|l| l.contains("busy_timeout_ms")));
-    }
-}
+// --- The data step reads no number of its own ---
 
 #[test]
 fn the_migrate_module_reads_no_number_of_its_own() {
@@ -297,19 +249,13 @@ fn the_migrate_module_reads_no_number_of_its_own() {
 #[test]
 fn memory_absent_and_empty_files_take_no_data_step() {
     let mut never = |_: u64| -> Result<(), String> { panic!("no gate without 1.5.5 rows") };
-    assert_eq!(run(":memory:", &mut never, &quick()), Ok(Arm::Ephemeral));
+    assert_eq!(go(":memory:", &mut never, &quick()), Ok(Arm::Ephemeral));
     let path = scratch(NO_CREDENTIALS);
     let absent = path.with_file_name("absent.db");
-    assert_eq!(
-        run(path_text(&absent), &mut never, &quick()),
-        Ok(Arm::Fresh)
-    );
+    assert_eq!(go(path_text(&absent), &mut never, &quick()), Ok(Arm::Fresh));
     assert!(!absent.exists(), "detect creates nothing");
     std::fs::write(&absent, b"").unwrap();
-    assert_eq!(
-        run(path_text(&absent), &mut never, &quick()),
-        Ok(Arm::Fresh)
-    );
+    assert_eq!(go(path_text(&absent), &mut never, &quick()), Ok(Arm::Fresh));
     assert_eq!(std::fs::read(&absent).unwrap(), b"");
 }
 
@@ -342,10 +288,7 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
         asked.push(n);
         Ok(())
     };
-    assert_eq!(
-        run(path_text(&path), &mut gate, &quick()),
-        Ok(Arm::Migrated)
-    );
+    assert_eq!(go(path_text(&path), &mut gate, &quick()), Ok(Arm::Migrated));
     assert_eq!(asked, [1], "one recoverable credential, asked once");
 
     let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -363,7 +306,7 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(format, 2u32.to_le_bytes());
+    assert_eq!(format, 3u32.to_le_bytes());
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -379,7 +322,7 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
 
     let rows = import(&path);
     let (tags, from, to) = summary(&rows);
-    assert_eq!((from, to), (6, 2));
+    assert_eq!((from, to), (6, 3));
     for (i, tag) in [
         table::KEY,
         table::CREDENTIAL,
@@ -435,10 +378,7 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
     assert_eq!(dump(&path), migrated);
     // A second boot takes the current path.
     let mut never = |_: u64| -> Result<(), String> { panic!("a current store asks no gate") };
-    assert_eq!(
-        run(path_text(&path), &mut never, &quick()),
-        Ok(Arm::Current)
-    );
+    assert_eq!(go(path_text(&path), &mut never, &quick()), Ok(Arm::Current));
     assert_eq!(dump(&path), migrated);
 }
 
@@ -448,7 +388,7 @@ fn a_store_without_recoverable_rows_never_asks_the_gate() {
     let path = scratch(NO_CREDENTIALS);
     let mut never = |_: u64| -> Result<(), String> { panic!("zero recoverable rows ask nothing") };
     assert_eq!(
-        run(path_text(&path), &mut never, &quick()),
+        go(path_text(&path), &mut never, &quick()),
         Ok(Arm::Migrated)
     );
     let rows = import(&path);
@@ -482,7 +422,7 @@ fn a_refusing_gate_leaves_the_file_byte_identical() {
         Err("CONFIG: add credentials.at_rest.key".to_owned())
     };
     assert_eq!(
-        run(path_text(&path), &mut gate, &quick()),
+        go(path_text(&path), &mut gate, &quick()),
         Err("CONFIG: add credentials.at_rest.key".to_owned())
     );
     assert_eq!(asked, 1);
@@ -523,7 +463,7 @@ fn a_recoverable_row_added_after_detect_is_recounted_under_the_lock() {
         Err("CONFIG: no at-rest key".to_owned())
     };
     assert_eq!(
-        run(path_text(&path), &mut gate, &hooks),
+        go(path_text(&path), &mut gate, &hooks),
         Err("CONFIG: no at-rest key".to_owned())
     );
     assert_eq!(asked, [1], "n0 = 0 asks nothing; n1 = 1 asks once");
@@ -538,7 +478,7 @@ fn a_recoverable_row_added_after_detect_is_recounted_under_the_lock() {
 fn a_kill_at_each_step_converges_on_the_uninterrupted_result() {
     let reference = scratch(RECOVERABLE);
     assert_eq!(
-        run(path_text(&reference), &mut admit, &quick()),
+        go(path_text(&reference), &mut admit, &quick()),
         Ok(Arm::Migrated)
     );
     let uninterrupted = dump(&reference);
@@ -554,7 +494,7 @@ fn a_kill_at_each_step_converges_on_the_uninterrupted_result() {
             fail: &fail,
             ..quick()
         };
-        let refusal = run(path_text(&path), &mut admit, &hooks).unwrap_err();
+        let refusal = go(path_text(&path), &mut admit, &hooks).unwrap_err();
         assert!(refusal.starts_with("STORE"), "{stop}: {refusal}");
         assert_eq!(
             dump(&path),
@@ -563,7 +503,7 @@ fn a_kill_at_each_step_converges_on_the_uninterrupted_result() {
         );
         assert!(open_as_155(&path).is_ok(), "1.5.5 still opens it ({stop})");
         assert_eq!(
-            run(path_text(&path), &mut admit, &quick()),
+            go(path_text(&path), &mut admit, &quick()),
             Ok(Arm::Migrated)
         );
         assert_eq!(
@@ -587,7 +527,7 @@ fn verify_refuses_an_altered_row_and_a_skipped_row() {
     let alter = |c: &Connection| {
         c.execute(
             "UPDATE records SET value = x'00' WHERE namespace=?1 AND key=(SELECT min(key) FROM records WHERE namespace=?1)",
-            [IMPORT_NS.0.as_slice()],
+            [IMPORT_NS.as_slice()],
         )
         .unwrap();
     };
@@ -609,7 +549,7 @@ fn verify_refuses_an_altered_row_and_a_skipped_row() {
     ] {
         let path = scratch(RECOVERABLE);
         let original = dump(&path);
-        let refusal = run(path_text(&path), &mut admit, &hooks).unwrap_err();
+        let refusal = go(path_text(&path), &mut admit, &hooks).unwrap_err();
         assert!(refusal.starts_with("VERIFY"), "{refusal}");
         assert_eq!(dump(&path), original);
     }
@@ -619,8 +559,9 @@ fn verify_refuses_an_altered_row_and_a_skipped_row() {
 #[test]
 fn the_marker_verdict_refuses_newer_older_and_unparseable_markers() {
     for (marker, word) in [
-        (3u32.to_le_bytes().to_vec(), "NEWER"),
+        (4u32.to_le_bytes().to_vec(), "NEWER"),
         (1u32.to_le_bytes().to_vec(), "UNSUPPORTED"),
+        (2u32.to_le_bytes().to_vec(), "UNSUPPORTED"),
         (vec![2], "UNKNOWN"),
     ] {
         let path = scratch(RECOVERABLE);
@@ -636,8 +577,11 @@ fn the_marker_verdict_refuses_newer_older_and_unparseable_markers() {
         }
         let before = std::fs::read(&path).unwrap();
         let mut never = |_: u64| -> Result<(), String> { panic!("a marker verdict asks no gate") };
-        let refusal = run(path_text(&path), &mut never, &quick()).unwrap_err();
+        let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
         assert!(refusal.starts_with(word), "{word}: {refusal}");
+        if word == "UNSUPPORTED" {
+            assert!(refusal.contains(RECEIPT_ERA_REFUSAL), "{refusal}");
+        }
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
@@ -672,7 +616,7 @@ fn stores_older_than_155_are_refused_with_text_e_or_k() {
         }
         let before = std::fs::read(&path).unwrap();
         let mut never = |_: u64| -> Result<(), String> { panic!("no gate") };
-        let refusal = run(path_text(&path), &mut never, &quick()).unwrap_err();
+        let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
         assert!(refusal.starts_with("UNSUPPORTED"), "v{version}: {refusal}");
         assert!(refusal.contains(text), "v{version}: {refusal}");
         assert!(refusal.contains(&format!("v{version}")), "{refusal}");
@@ -697,7 +641,7 @@ fn the_structure_check_survives_renames_and_names_a_differing_table() {
         }
     }
     assert_eq!(
-        run(path_text(&path), &mut admit, &quick()),
+        go(path_text(&path), &mut admit, &quick()),
         Ok(Arm::Migrated)
     );
 
@@ -708,7 +652,7 @@ fn the_structure_check_survives_renames_and_names_a_differing_table() {
         .unwrap();
     let before = std::fs::read(&path).unwrap();
     let mut never = |_: u64| -> Result<(), String> { panic!("no gate before the structure check") };
-    let refusal = run(path_text(&path), &mut never, &quick()).unwrap_err();
+    let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
     assert!(refusal.starts_with("UNKNOWN"), "{refusal}");
     assert!(refusal.contains("`denylist`"), "{refusal}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -728,7 +672,7 @@ fn a_live_writer_holding_the_file_in_wal_is_refused() {
     );
     assert_eq!(count(&live, "keys"), 4);
     let before = std::fs::read(&path).unwrap();
-    let refusal = run(path_text(&path), &mut admit, &quick()).unwrap_err();
+    let refusal = go(path_text(&path), &mut admit, &quick()).unwrap_err();
     assert!(refusal.starts_with("LIVE_WRITER"), "{refusal}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(
@@ -738,7 +682,7 @@ fn a_live_writer_holding_the_file_in_wal_is_refused() {
     );
     drop(live);
     assert_eq!(
-        run(path_text(&path), &mut admit, &quick()),
+        go(path_text(&path), &mut admit, &quick()),
         Ok(Arm::Migrated)
     );
 }
@@ -755,8 +699,8 @@ fn two_nodes_booted_together_migrate_once() {
         ..Hooks::NONE
     };
     let arms: Vec<Result<Arm, String>> = std::thread::scope(|s| {
-        let a = s.spawn(|| run(path_text(&path), &mut admit, &hooks()));
-        let b = s.spawn(|| run(path_text(&path), &mut admit, &hooks()));
+        let a = s.spawn(|| go(path_text(&path), &mut admit, &hooks()));
+        let b = s.spawn(|| go(path_text(&path), &mut admit, &hooks()));
         vec![a.join().unwrap(), b.join().unwrap()]
     });
     assert_eq!(
