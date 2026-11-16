@@ -255,7 +255,7 @@ mod tests {
         .unwrap();
         let config = serde_json::to_vec(&serde_json::json!({"db_path":source})).unwrap();
         {
-            let store = SqliteV4::open(&config, &[], None).unwrap();
+            let store = SqliteV4::unmigrated(&config).unwrap();
             assert!(store.connect_now().is_err());
             let limit = lifecycle::Bounds {
                 items: 64,
@@ -543,7 +543,7 @@ mod tests {
                 retained.rows[0].value.expose_own(&store.owner),
                 page.rows[0].value.expose_own(&store.owner)
             );
-            let reopened = SqliteV4::open(&config, &[], None).unwrap();
+            let reopened = SqliteV4::unmigrated(&config).unwrap();
             let Response::Inspected(current) =
                 run(&reopened, &Request::Inspect { bounds: limit }).unwrap()
             else {
@@ -659,7 +659,7 @@ mod interpretation_tests {
         )
         .unwrap();
         let config = serde_json::to_vec(&serde_json::json!({"db_path":source})).unwrap();
-        let store = SqliteV4::open(&config, &[], None).unwrap();
+        let store = SqliteV4::unmigrated(&config).unwrap();
         let bounds = lifecycle::Bounds {
             items: 64,
             bytes: 4 * 1024 * 1024,

@@ -489,18 +489,64 @@ fn legacy_unknown_partial_and_unmarked_databases_are_not_modified() {
     }
 }
 
+/// MIGRATE-ON-BOOT §5: a 1.5.5 store holding recoverable credentials is refused by the
+/// recoverable gate when no host admits them for sealing (here: no host), before any write.
+/// (The 1.5.5 capture without credentials now migrates: see the next test.)
 #[test]
 fn published_legacy_fixture_copy_refuses_without_data_change() {
     let source =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1.5.5/governance.db");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v6-release-1.0.6.db");
     let original = std::fs::read(&source).unwrap();
     let (path, cfg) = file_settings();
     std::fs::write(&path, &original).unwrap();
-    assert!(opened(&cfg, &[], None).is_err());
+    let Err(refusal) = opened(&cfg, &[], None) else {
+        panic!("recoverable rows with no admitting host must be refused")
+    };
+    assert!(refusal.starts_with("CONFIG"), "{refusal}");
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(std::fs::read(&source).unwrap(), original);
     close_file(&path);
     // Read-only WAL inspection may create locking sidecars on the disposable copy.
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+/// MIGRATE-ON-BOOT §5: `open` migrates the 1.5.5 capture in place before anything else reads
+/// it; the native store it leaves opens as an empty dataset (IMPORT counts toward no emptiness
+/// proof), Initialize admits it, and the IMPORT rows survive for core's records step.
+#[test]
+fn a_155_capture_migrates_at_open_and_serves_natively_with_its_import_rows() {
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1.5.5/governance.db");
+    let (path, cfg) = file_settings();
+    std::fs::copy(&source, &path).unwrap();
+    let s = opened(&cfg, &[], None).unwrap();
+    assert_eq!(s.facts().durability, Durability::Local);
+    assert_eq!(s.facts().physical_version, PHYSICAL_VERSION);
+    let imported = |s: &SqliteV4| -> i64 {
+        s.guard()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM records WHERE namespace=?1",
+                [&control::IMPORT_NAMESPACE.0[..]],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let rows = imported(&s);
+    assert!(rows > 1, "SUMMARY and the 1.5.5 rows");
+    bootstrap(&s);
+    applied(&s, candidate(&s, 2, vec![put(b"k", b"v")]));
+    assert_eq!(read_key(&s, b"k"), Some(b"v".to_vec()));
+    assert_eq!(imported(&s), rows);
+    let dataset = s.facts().dataset;
+    drop(s);
+    // The next boot is the current path, the same dataset.
+    let s = opened(&cfg, &[], None).unwrap();
+    assert_eq!(s.facts().dataset, dataset);
+    assert_eq!(imported(&s), rows);
+    drop(s);
+    close_file(&path);
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
