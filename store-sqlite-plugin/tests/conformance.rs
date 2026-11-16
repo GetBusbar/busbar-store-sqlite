@@ -32,6 +32,11 @@ impl Scratch {
     fn db(&self) -> PathBuf {
         self.0.join("native.db")
     }
+    /// A file per suite instance: suites::store opens every case on its own instance and needs an empty dataset
+    /// on each open, so a file-backed config names the literal `{instance}` token, which the suite replaces.
+    fn per_instance(&self) -> PathBuf {
+        self.0.join("{instance}.db")
+    }
 }
 
 impl Drop for Scratch {
@@ -53,7 +58,7 @@ fn the_store_suite_holds_for_this_plugin() {
     let scratch = Scratch::new("suite");
     suites::store(
         &PLUGIN,
-        &bag(serde_json::json!({}), &scratch.db()),
+        &bag(serde_json::json!({}), &scratch.per_instance()),
         FakeNeeds::new(),
     );
 }
@@ -65,7 +70,7 @@ fn the_store_suite_holds_with_an_input_budget_and_a_short_busy_timeout() {
         &PLUGIN,
         &bag(
             serde_json::json!({"input_budget_bytes": 1_048_576, "busy_timeout_ms": 250}),
-            &scratch.db(),
+            &scratch.per_instance(),
         ),
         FakeNeeds::new(),
     );
