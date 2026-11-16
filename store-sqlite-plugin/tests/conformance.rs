@@ -8,10 +8,26 @@ use busbar_plugin_loader::dispatch::{
     load_dropped, load_linked, rendering_of_library, Bind, ConnTable, DispatchConfig, Dispatcher,
     LinkedRow, NoSink, Plugin,
 };
-use busbar_plugin_loader::store_v4::{Limits, LoadedPersistence};
+use busbar_plugin_loader::store_v4::Limits;
+use busbar_plugin_test::{Host, Image};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The store as the facade loads it: its linked door, or the built cdylib stating what the linked
+/// door states (`Image::cdylib` finds it through `BUSBAR_PLUGIN_CDYLIB` or the profile directory).
+fn image(dropped: bool) -> Image<StoreV4> {
+    if dropped {
+        Image::cdylib("busbar_store_sqlite_plugin", busbar_store_sqlite::door)
+    } else {
+        Image::linked(busbar_store_sqlite::door)
+    }
+}
+fn host() -> Host {
+    Host::new(busbar_contract::services::test_caller_binding())
+}
+
+// The loader-level loading below (`cdylib`, `plugin`, `limits`) serves only the bootstrap test, which
+// stays off the facade until it can open a store as a `LoadedPrepared` (no such SDK row yet).
 fn cdylib() -> PathBuf {
     let path = std::env::var_os("BUSBAR_PLUGIN_CDYLIB")
         .map(PathBuf::from)
@@ -91,8 +107,7 @@ fn exercise(dropped: bool) {
     rt.block_on(async {
         let mut dataset = None;
         for _ in 0..2 {
-            let dispatcher = Arc::new(Dispatcher::new(DispatchConfig::default(), busbar_contract::services::test_caller_binding()));
-            let backend = LoadedPersistence::open(plugin(dropped, &dispatcher), dispatcher, &settings, limits()).await.unwrap();
+            let backend = host().store(image(dropped), "sqlite-native-conformance", &settings).await.unwrap();
             let info = backend.info();
             if let Some(previous) = dataset { assert_eq!(info.dataset, previous); }
             dataset = Some(info.dataset);

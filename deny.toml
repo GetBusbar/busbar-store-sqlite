@@ -5,6 +5,8 @@
 # dependency-policy exceptions listed below.
 [graph]
 all-features = false
+# Dev-dependencies are the test host and are never in the artifact (rule 1b).
+exclude-dev = true
 
 [advisories]
 version = 2

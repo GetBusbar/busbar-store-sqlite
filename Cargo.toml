@@ -31,6 +31,12 @@ license = "Apache-2.0"
 publish = false
 repository = "https://github.com/GetBusbar/busbar-store-sqlite"
 
+# SDK-SAFE-TEST-HOST r7 section 10.6 check 4: member features that are test-only (named `test*`, or
+# forwarding to busbar-contract test-support/abi-scan/test-seal or to a loader/facade feature). Neither
+# member declares a feature, so the list is empty.
+[workspace.metadata.busbar]
+test-only-features = []
+
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
 # today trips as needless_update. Members take it with `[lints] workspace = true`.
@@ -53,9 +59,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
-busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "42c3e6fb4e6f99e5e00552afd1320417b93fdf16" }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the members' one busbar test dependency, dev-only.
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "42c3e6fb4e6f99e5e00552afd1320417b93fdf16" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
