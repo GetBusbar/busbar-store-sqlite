@@ -20,9 +20,9 @@ use busbar_plugin_abi::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
 };
 use busbar_plugin_abi::records::{tag, Rec, RecErr, Records, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store as wire;
 use rusqlite::{params, Connection};
-use zeroize::Zeroizing;
 
 use crate::schema::{self, PHYSICAL_VERSION};
 use crate::settings::Settings;
@@ -598,7 +598,7 @@ impl Engine {
         let mut cursor = stmt
             .query(params![head.namespace.as_slice(), bound])
             .map_err(db)?;
-        let mut rows: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)> = Vec::new();
+        let mut rows: Vec<(SecureVec, SecureVec)> = Vec::new();
         rows.try_reserve(max_rows.min(256)).map_err(|_| limit())?;
         let mut used = 0usize;
         let mut more = false;
@@ -627,7 +627,11 @@ impl Engine {
                 break;
             }
             rows.try_reserve(1).map_err(|_| limit())?;
-            rows.push((key.to_vec(), Zeroizing::new(value.to_vec())));
+            let mut held_key = SecureVec::with_capacity(key.len()).map_err(|_| limit())?;
+            held_key.extend(key).map_err(|_| limit())?;
+            let mut held_value = SecureVec::with_capacity(value.len()).map_err(|_| limit())?;
+            held_value.extend(value).map_err(|_| limit())?;
+            rows.push((held_key, held_value));
             used += size;
         }
         if more && rows.is_empty() {
@@ -647,16 +651,12 @@ impl Engine {
                 generation: g,
             },
         )?;
+        let mut scratch = SecureVec::new();
         for (key, value) in &rows {
-            let rec_head = wire::RowRec {
-                key_len: u32::try_from(key.len()).map_err(|_| limit())?,
-                _r: 0,
-            };
-            out.put_pod_tail(
-                wire::tag::ROW,
-                &rec_head,
-                &[key.as_slice(), value.as_slice()].concat(),
-            )?;
+            slot::write_row(out, &mut scratch, key, value).map_err(|e| match e {
+                slot::RowErr::Full(e) => Fail::from(e),
+                slot::RowErr::Size | slot::RowErr::Allocation => limit(),
+            })?;
         }
         if more {
             let last = rows.last().ok_or_else(corrupt)?;
@@ -674,10 +674,26 @@ impl Engine {
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
         self.admit(req)?;
-        let c = slot::decode_commit(Records::new(req)).map_err(|e| match e {
-            CommitErr::Fault(e) => Fail::from(e),
-            CommitErr::Refused => invalid("a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0"),
+        let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
+            slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
+            slot::PrepareErr::Allocation => limit(),
+            slot::PrepareErr::Commit(CommitErr::Refused) => invalid("a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0"),
         })?;
+        // Prepare namespace metadata before taking SQLite's database-wide writer lock. Only the
+        // exclusive entries advance generations, after the earlier M1 verdict checks below.
+        let plan = slot::try_prelude_order(
+            c.head
+                .fences
+                .iter()
+                .chain(&c.predicates)
+                .map(|c| (&c.namespace, c.key, slot::Use::Condition))
+                .chain(
+                    c.mutations
+                        .iter()
+                        .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
+                ),
+        )
+        .map_err(|_| limit())?;
         // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
         self.bind(c.head.id.dataset)?;
         let mut conn = self.guard()?;
@@ -746,15 +762,11 @@ impl Engine {
             return Ok(());
         }
         // Step 5: every namespace's next generation, checked before any effect.
-        let mut mutated: Vec<[u8; 16]> = Vec::new();
-        for m in &c.mutations {
-            if !mutated.contains(&m.namespace) {
-                stage(&mut mutated, m.namespace)?;
-            }
-        }
-        mutated.sort_unstable();
         let mut advances: Vec<([u8; 16], u64)> = Vec::new();
-        for ns in mutated {
+        for ns in plan
+            .iter()
+            .filter_map(|(ns, exclusive)| exclusive.then_some(*ns))
+        {
             let next = generation(&tx, ns)?
                 .checked_add(1)
                 .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
