@@ -25,8 +25,6 @@ busbar-plugin-abi = { workspace = true }
 # `bundled` compiles SQLite from source so the plugin has no system libsqlite3 dependency at all.
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
-# Stored values read out of a scan page are wiped when they are dropped.
-zeroize = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
