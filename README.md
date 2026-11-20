@@ -25,11 +25,9 @@ built library into busbar's plugins folder, set
 `store: { module: sqlite, settings: {...} }`, and busbar loads it in-process at boot
 (`dlopen`'d, not spawned as a separate process).
 
-- A durable store for busbar's governance data (the config names its store): virtual
-  keys, credentials, usage and metering ledgers, the durable audit log,
-  and every plane's durable records (A2A tasks and their provenance
-  chains, MCP demotions, single-use approval tokens,
-  push-callback capabilities, and any record kind a plane declares) —
+- A durable home for the records core commits through the store kind (the config names
+  its store): opaque keys and values in namespaces, read, scanned and committed
+  atomically. What a record means is core's; the store never decodes one —
   single-node, file-backed, zero external dependencies (SQLite is bundled).
 - The reference `kind: store` plugin: a minimal example of adapting an
   engine-agnostic storage backend to the plugin C ABI.
@@ -53,7 +51,9 @@ bag first: a 1.5.5 bag keeps `db_path` and a whole-number `busy_timeout_ms` (cla
 log line), keeps `input_budget_bytes`, and drops every other key with one log line naming it; the canonical
 bag is stated back to core, and a canonical bag is a fixed point. It then reads one marker in the file: a
 current file is opened with nothing written. A busbar 1.5.5 file is converted in place in one exclusive
-transaction (its rows become R0 rows under the import namespace for core to read, the 1.5.5 tables are kept
+transaction (every row of every 1.5.5 table is copied, cell for cell and with no meaning attached, as an
+opaque legacy row (table, then cells) under the import namespace for core to read; core's migration gives
+the rows their meaning; the 1.5.5 tables are kept
 as `busbar155_*`, and a stub makes a 1.5.5 open fail), after the host's recoverable-credential gate admits
 it. A file written by a newer build is refused (`NEWER`), a pre-release 1.6 file (physical format 1 or 2) is
 refused with the receipt-era explanation, another SQLite file is refused as unknown, and a live 1.5.5 process
@@ -86,9 +86,10 @@ not relative to the plugin, the config file, or `plugins.dir`. Under
 systemd without an explicit `WorkingDirectory=`, or across a deploy that
 changes cwd between restarts, the engine can silently bind to a
 *different* file each time: it boots healthy, but against an empty
-database (no virtual keys, no budgets, no usage history). This looks
+database (none of the records core committed before). This looks
 like nothing is wrong at boot — it reads as data loss only once someone
-notices the governance state is missing. Always set `db_path` to a full
+notices the records are missing. The default file name is kept from
+1.5.5, so an upgraded node with no `db_path` opens the same file it did. Always set `db_path` to a full
 absolute path (e.g. `/var/lib/busbar/governance.db`, as in the example
 below) in production.
 

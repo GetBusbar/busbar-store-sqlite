@@ -80,6 +80,42 @@ fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
 }
 
 #[test]
+fn negative_zero_restores_the_default_and_replays_as_a_fixed_point() {
+    let settled = settle(br#"{"busy_timeout_ms":-0}"#).expect("old setting converts");
+    assert_eq!(settled.settings.busy_timeout_ms, 5000);
+    assert_eq!(canonical(&settled), serde_json::json!({}));
+    assert_eq!(settled.lines.len(), 1);
+    assert!(settled.lines[0].contains("busy_timeout_ms"));
+
+    let again = settle(settled.canonical.as_ref().expect("converted bag")).expect("replay");
+    assert_eq!(again.settings, settled.settings);
+    assert_eq!(again.canonical, None);
+    assert!(again.lines.is_empty());
+}
+
+#[test]
+fn settings_duplicates_keep_the_last_value_and_reports_remain_sorted() {
+    let settled = settle(
+        br#"{"z_future":1,"busy_timeout_ms":-0,"db_path":false,"a_future":2,"busy_timeout_ms":731,"db_path":"x.db"}"#,
+    )
+    .expect("last settings win");
+    assert_eq!(settled.settings.db_path, "x.db");
+    assert_eq!(settled.settings.busy_timeout_ms, 731);
+    assert_eq!(
+        canonical(&settled),
+        serde_json::json!({"db_path":"x.db", "busy_timeout_ms":731})
+    );
+    assert_eq!(settled.lines.len(), 2);
+    assert!(settled.lines[0].contains("a_future"));
+    assert!(settled.lines[1].contains("z_future"));
+    assert!(settle(br#"{"db_path":"x.db","db_path":false}"#).is_err());
+    let defaults = settle(br#"{"busy_timeout_ms":731,"busy_timeout_ms":null}"#)
+        .expect("last null uses the default");
+    assert_eq!(defaults.settings.busy_timeout_ms, 5000);
+    assert_eq!(defaults.canonical, None);
+}
+
+#[test]
 fn a_canonical_bag_answers_nothing_and_a_bad_kept_setting_is_refused_as_config() {
     for bag in [
         &b""[..],
@@ -101,7 +137,7 @@ fn a_canonical_bag_answers_nothing_and_a_bad_kept_setting_is_refused_as_config()
         b"[]",
         b"{",
     ] {
-        let fail = settle(bag).err().expect("refused");
+        let fail = settle(bag).expect_err("refused");
         assert_eq!(
             fail.code(),
             busbar_plugin_abi::fail::refused::R_CONFIG,
@@ -151,7 +187,12 @@ fn the_schema_and_open_agree_on_every_bag() {
 fn the_busy_timeout_ceiling_stays_under_cores_30_s_store_call_budget() {
     // Core applies one 30 s deadline to store commits and bootstrap (submit_watched); a lock wait that reaches it is a
     // watchdog quarantine, not a plugin answer. The ceiling leaves room for more than one busy wait plus an fsync.
-    assert!(MAX_BUSY_MS < 30_000, "MAX_BUSY_MS = {MAX_BUSY_MS}");
+    const {
+        assert!(
+            MAX_BUSY_MS < 30_000,
+            "MAX_BUSY_MS must stay under core's 30 s store-call budget"
+        )
+    };
 }
 
 /// TRANSPORT-SECURITY-POLICY §5 and §8 sqlite P arm: the store is a local file, so `check` declares no
