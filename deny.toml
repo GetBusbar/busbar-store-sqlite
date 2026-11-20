@@ -243,13 +243,10 @@ allow-git = [
     # The forge copy of core, where Cargo.toml must name it: a [patch.'https://github.com/GetBusbar/busbar']
     # row (cargo refuses a patch of its own URL), or a git dependency that names core on the forge.
     "https://github.com/GetBusbar/busbar.git",
-    "https://github.com/MattJackson/aws-lc-sys",
     # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
     "https://github.com/MattJackson/http",
     # Adopted TLS output/ticket storage r2; immutable revision in consuming locks.
     "https://github.com/MattJackson/rustls",
-    "https://github.com/MattJackson/jobserver-rs",
-    "https://github.com/MattJackson/dunce",
     # YAML: busbar's opt-in serde_yaml-compatibility patches, offered upstream; exact revisions in
     # the root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/serde-saphyr",
