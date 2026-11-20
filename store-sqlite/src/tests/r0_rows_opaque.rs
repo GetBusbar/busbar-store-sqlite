@@ -80,7 +80,7 @@ fn legacy_rows(rows: &[(Vec<u8>, Vec<u8>)]) -> BTreeMap<String, Vec<Vec<Owned>>>
         let key_cells = cells::decode(&key[1..]).unwrap();
         assert_eq!(
             key_cells.first(),
-            Some(&Cell::Text(*name)),
+            Some(&Cell::Text(name)),
             "the key leads with the table id"
         );
         out.entry((*name).to_owned())
