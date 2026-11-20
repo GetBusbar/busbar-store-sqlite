@@ -37,5 +37,9 @@ busbar-plugin-test = { workspace = true, features = ["test-seal"] }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 
+[package.metadata.busbar]
+# The linked store logic opens the SQLite database file (rule S10: file access is by declared need).
+needs = ["filesystem"]
+
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

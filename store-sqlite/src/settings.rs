@@ -136,6 +136,16 @@ fn config(text: String) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
+/// The typed reading v1.0.6 kept a number by: an unsigned whole number. A token written with a sign is not one,
+/// `-0` included, whatever value the JSON stack in this build gives it (a stack that keeps exact numbers reads
+/// `-0` as the integer 0; 1.5.5 read it as a float and used its default).
+fn whole(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(n) if !n.to_string().starts_with('-') => n.as_u64(),
+        _ => None,
+    }
+}
+
 /// THE SETTINGS BAG RULE (round 31: `open` and `check` convert, on every load path). From 1.5.5 the bag keeps what
 /// store-sqlite v1.0.6 read: `db_path`, and `busy_timeout_ms` when its typed reading is a whole number (clamped to
 /// [`MAX_BUSY_MS`], with a line); 1.6 adds `input_budget_bytes`. Every other key is dropped with one line naming it.
@@ -169,7 +179,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
     };
     let (mut kept, mut lines) = (serde_json::Map::new(), Vec::new());
     for (key, value) in bag {
-        let (keep, line) = match (key.as_str(), value.as_u64()) {
+        let (keep, line) = match (key.as_str(), whole(&value)) {
             ("db_path", _) => (Some(value), None),
             ("input_budget_bytes", _) => (Some(value), None),
             ("busy_timeout_ms", Some(0..=MAX_BUSY_MS)) => (Some(value), None),

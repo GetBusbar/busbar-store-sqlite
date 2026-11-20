@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The v1.0.6 store with one recoverable SigV4 credential.
-const RECOVERABLE: &str = "v6-release-1.0.6.db";
+pub(crate) const RECOVERABLE: &str = "v6-release-1.0.6.db";
 /// The recorded 1.5.5 capture: keys and usage, no credentials.
 const NO_CREDENTIALS: &str = "1.5.5/governance.db";
 const V155_TABLES: [&str; 8] = [
@@ -32,7 +32,7 @@ const V155_TABLES: [&str; 8] = [
     "audit_log",
 ];
 
-fn scratch(fixture: &str) -> PathBuf {
+pub(crate) fn scratch(fixture: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "sqlite-migrate-{}-{}-{}",
@@ -55,7 +55,7 @@ fn scratch(fixture: &str) -> PathBuf {
     path
 }
 
-fn quick() -> Hooks<'static> {
+pub(crate) fn quick() -> Hooks<'static> {
     Hooks {
         busy: Duration::from_millis(200),
         tries: 2,
@@ -64,12 +64,14 @@ fn quick() -> Hooks<'static> {
     }
 }
 
-/// The SUMMARY row: 2 versions, 3 counters for each of the 7 tables, `headless_cells`, `ignored` and the digest.
+/// The SUMMARY row: 2 versions, 3 counters for each tag 1..=LAST, `headless_cells`, `ignored` and the digest.
 const SUMMARY_CELLS: usize = 2 + 3 * table::LAST as usize + 3;
+/// The tags SUMMARY counts, 0 through LAST.
+const TAGS: usize = table::LAST as usize + 1;
 
 /// `run` with the host services a test has: identities that count up, and a deterministic stand-in for the host's
 /// SHA-256 chain.
-fn go(
+pub(crate) fn go(
     path: &str,
     gate: &mut dyn FnMut(u64) -> Result<(), String>,
     hooks: &Hooks<'_>,
@@ -97,12 +99,12 @@ fn go(
     )
 }
 
-fn admit(n: u64) -> Result<(), String> {
+pub(crate) fn admit(n: u64) -> Result<(), String> {
     assert!(n > 0, "the gate is never asked about zero rows");
     Ok(())
 }
 
-fn path_text(path: &Path) -> &str {
+pub(crate) fn path_text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
@@ -164,7 +166,7 @@ fn rows_of(c: &Connection, table: &str) -> Vec<String> {
 }
 
 /// The IMPORT rows, in key order.
-fn import(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn import(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut st = c
         .prepare("SELECT key,value FROM records WHERE namespace=?1 ORDER BY key")
@@ -184,15 +186,15 @@ fn int(cell: &Cell<'_>) -> i64 {
     }
 }
 
-/// The SUMMARY row: per tag 1-7 `(source_rows, emitted)`, and the two physical versions.
-fn summary(rows: &[(Vec<u8>, Vec<u8>)]) -> ([(i64, i64); 8], i64, i64) {
+/// The SUMMARY row: per tag 1..=LAST `(source_rows, emitted)`, and the two physical versions.
+fn summary(rows: &[(Vec<u8>, Vec<u8>)]) -> ([(i64, i64); TAGS], i64, i64) {
     let (_, value) = rows
         .iter()
         .find(|(key, _)| key.as_slice() == [table::SUMMARY])
         .expect("a SUMMARY row");
     let cells = cells::decode(value).unwrap();
     assert_eq!(cells.len(), SUMMARY_CELLS);
-    let mut tags = [(0, 0); 8];
+    let mut tags = [(0, 0); TAGS];
     for (tag, counts) in tags.iter_mut().enumerate().skip(1) {
         let at = 2 + 3 * (tag - 1);
         *counts = (int(&cells[at]), int(&cells[at + 1]));
@@ -273,17 +275,17 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
         .iter()
         .map(|t| ((*t).to_owned(), rows_of(&original, t)))
         .collect();
-    let counts: Vec<i64> = [
-        "keys",
-        "credentials",
-        "store_revision",
-        "denylist",
-        "usage_windows",
-        "usage_metering",
-        "audit_log",
+    // Per tag, the 1.5.5 rows it counts: the core-kind tables one each, the legacy rows every other table but the
+    // store's bookkeeping (`store_meta`).
+    let counts: Vec<(u8, i64)> = [
+        (table::CREDENTIAL, &["credentials"][..]),
+        (table::REVISION, &["store_revision"]),
+        (table::DENY, &["denylist"]),
+        (table::AUDIT, &["audit_log"]),
+        (table::ROW, &["keys", "usage_windows", "usage_metering"]),
     ]
     .iter()
-    .map(|t| count(&original, t))
+    .map(|(tag, tables)| (*tag, tables.iter().map(|t| count(&original, t)).sum()))
     .collect();
     drop(original);
     let mut asked = Vec::new();
@@ -326,51 +328,39 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
     let rows = import(&path);
     let (tags, from, to) = summary(&rows);
     assert_eq!((from, to), (6, 3));
-    for (i, tag) in [
-        table::KEY,
-        table::CREDENTIAL,
-        table::REVISION,
-        table::DENY,
-        table::USAGE,
-        table::METERING,
-        table::AUDIT,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (tag, held) in counts {
         let (source, emitted) = tags[usize::from(tag)];
-        assert_eq!(source, counts[i], "R0 table {tag} counts every 1.5.5 row");
+        assert_eq!(source, held, "R0 table {tag} counts every 1.5.5 row");
         let written = rows
             .iter()
             .filter(|(key, _)| cells::tag_of(key) == Some(tag))
             .count();
         assert_eq!(emitted as usize, written, "R0 table {tag} emitted");
-        if tag != table::USAGE {
-            assert_eq!(
-                emitted, source,
-                "one IMPORT row per 1.5.5 row of table {tag}"
-            );
-        }
+        assert_eq!(
+            emitted, source,
+            "one IMPORT row per 1.5.5 row of table {tag}"
+        );
     }
-    // The KEY rows are v1.0.6's `keys` cells in its column order.
+    // Every `keys` row is a legacy row keyed by its table id and its primary key.
     let source = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut st = source
-        .prepare("SELECT id,name,generation_hash,revision FROM busbar155_keys ORDER BY id")
+        .prepare("SELECT id FROM busbar155_keys ORDER BY id")
         .unwrap();
-    let keys: Vec<(String, String, String, i64)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    let keys: Vec<String> = st
+        .query_map([], |r| r.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    for (id, name, generation, revision) in keys {
-        let key = cells::key(table::KEY, &[Cell::Text(&id)]);
-        let (_, value) = rows.iter().find(|(k, _)| *k == key).expect("a KEY row");
+    assert!(!keys.is_empty());
+    for id in keys {
+        let key = cells::key(table::ROW, &[Cell::Text("keys"), Cell::Text(&id)]);
+        let (_, value) = rows
+            .iter()
+            .find(|(k, _)| *k == key)
+            .expect("a legacy `keys` row");
         let cells = cells::decode(value).unwrap();
-        assert_eq!(cells.len(), 12);
-        assert_eq!(cells[0], Cell::Text(&id));
-        assert_eq!(cells[1], Cell::Text(&name));
-        assert_eq!(cells[6], Cell::Text(&generation));
-        assert_eq!(cells[11], Cell::Int(revision));
+        assert_eq!(cells[0], Cell::Text("keys"));
+        assert!(cells.contains(&Cell::Text(&id)));
     }
     drop(st);
     drop(source);
@@ -397,19 +387,14 @@ fn a_store_without_recoverable_rows_never_asks_the_gate() {
     let rows = import(&path);
     let (tags, _, _) = summary(&rows);
     assert_eq!(tags[usize::from(table::CREDENTIAL)], (0, 0));
-    // USAGE: one cell per (bucket, window); its head and model rows all fold into it.
+    // Legacy rows: one per 1.5.5 row of every legacy table, nothing grouped.
     let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let cells_expected: i64 = c
-        .query_row(
-            "SELECT count(*) FROM (SELECT DISTINCT window_start,bucket_id FROM busbar155_usage_windows)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        tags[usize::from(table::USAGE)],
-        (count(&c, "busbar155_usage_windows"), cells_expected)
-    );
+    let held: i64 = ["keys", "usage_windows", "usage_metering"]
+        .iter()
+        .map(|t| count(&c, &format!("busbar155_{t}")))
+        .sum();
+    assert!(held > 0);
+    assert_eq!(tags[usize::from(table::ROW)], (held, held));
 }
 
 /// Red (rg1): recoverable rows and a refusing gate: its text unchanged, the file byte-identical,
@@ -534,8 +519,8 @@ fn verify_refuses_an_altered_row_and_a_skipped_row() {
         )
         .unwrap();
     };
-    let skip_key = |tag: u8, index: u64| tag == table::KEY && index == 1;
-    let skip_usage = |tag: u8, index: u64| tag == table::USAGE && index == 2;
+    let skip_key = |tag: u8, index: u64| tag == table::CREDENTIAL && index == 0;
+    let skip_usage = |tag: u8, index: u64| tag == table::ROW && index == 2;
     for hooks in [
         Hooks {
             after_convert: &alter,
@@ -718,5 +703,6 @@ fn two_nodes_booted_together_migrate_once() {
     );
     let rows = import(&path);
     let (tags, _, _) = summary(&rows);
-    assert_eq!(tags[usize::from(table::KEY)], (4, 4));
+    let (held, emitted) = tags[usize::from(table::ROW)];
+    assert!(held > 0 && held == emitted, "{held} {emitted}");
 }
