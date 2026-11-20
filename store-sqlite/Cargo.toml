@@ -31,4 +31,8 @@ jsonschema = { workspace = true }
 # The safe test host (rule 1b: the only busbar dev-dependency).
 busbar-plugin-test = { workspace = true }
 # Native regression injects a commit failure and counts statements per commit (trace_v2).
-rusqlite = { workspace = true, features = ["hooks", "trace"] }
+rusqlite = { workspace = true, features = ["hooks", "trace", "limits"] }
+
+[package.metadata.busbar]
+# Opens the SQLite database file (rule S10: file access is by declared need).
+needs = ["filesystem"]

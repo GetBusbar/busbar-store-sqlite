@@ -19,6 +19,9 @@ const NS: [u8; 16] = [9; 16];
 const OTHER: [u8; 16] = [8; 16];
 const WRITER: [u8; 16] = [2; 16];
 
+#[path = "capacity_tests.rs"]
+mod capacity_tests;
+
 /// An engine over a fresh in-memory file whose three identities are the constants above.
 fn engine() -> Engine {
     engine_with(usize::MAX)
