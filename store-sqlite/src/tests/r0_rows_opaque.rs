@@ -125,7 +125,7 @@ fn r0_rows_copy_every_legacy_table_cell_for_cell() {
         copied.keys().map(String::as_str).collect::<Vec<_>>(),
         {
             let mut names = LEGACY.to_vec();
-            names.sort_unstable();
+            names.sort();
             names
         },
         "only the legacy tables are legacy rows"
