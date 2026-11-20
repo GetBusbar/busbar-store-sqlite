@@ -15,10 +15,12 @@ use std::sync::Arc;
 const CAPACITY_REFUSED: u32 = 7;
 const LENGTH: i32 = 1024;
 
+type Slot = (Vec<u8>, i64, i64, Vec<u8>, i64, i64);
+
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshot {
     records: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
-    slots: Vec<(Vec<u8>, i64, i64, Vec<u8>, i64, i64)>,
+    slots: Vec<Slot>,
     meta: Vec<(String, Vec<u8>)>,
 }
 
@@ -250,8 +252,7 @@ fn native_capacity_static_statement_toobig_is_not_candidate_capacity() {
         let c = e.connection();
         let error = c
             .prepare("SELECT 1")
-            .err()
-            .expect("native SQL text exceeds the limit");
+            .expect_err("native SQL text exceeds the limit");
         assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
     }
     assert!(try_commit(&e, &candidate(1, 1, vec![put(b"small", b"value")])).is_err());
