@@ -9,8 +9,9 @@
 //! Every entry takes the one connection's mutex and runs in one SQLite transaction (DEFERRED for a read or scan,
 //! IMMEDIATE for a commit, which serializes writers and is M1 step 0). Slot rows (G1) live in `slots`, never in
 //! `records`, so a read or scan of `SLOT_NS` sees an ordinary empty namespace (N11). Generation records (G2) live in
-//! `GENERATION_NS` of `records`, written only here and never by a mutation. Every SQLite error is FAILED, never a
-//! verdict: an unevaluated or unknown commit is resolved by core's readback, and a COMMIT error can be ambiguous.
+//! `GENERATION_NS` of `records`, written only here and never by a mutation. Candidate bindings or PUT rows that
+//! SQLite cannot represent may answer capacity only after acknowledged full rollback. Other errors are FAILED;
+//! in particular, a COMMIT error can be ambiguous and is never capacity or a persisted verdict.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -77,6 +78,13 @@ impl<'c> Tx<'c> {
     }
     fn commit(self) -> rusqlite::Result<()> {
         run(self.0, "COMMIT")
+    }
+    fn rollback(self) -> Result<(), Fail> {
+        run(self.0, "ROLLBACK").map_err(db)?;
+        if !self.0.is_autocommit() {
+            return Err(Fail::failed(failed::F_UNAVAILABLE));
+        }
+        Ok(())
     }
 }
 
@@ -177,22 +185,24 @@ pub(crate) fn delete_range(
     ns: [u8; 16],
     prefix: &[u8],
     length: i64,
-) -> rusqlite::Result<usize> {
+) -> Result<usize, CandidateError> {
     let mut upper = [0; BOUND];
     let n = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
     match successor(prefix, &mut upper) {
-        Some(upper) => c.prepare_cached(DELETE_RANGE_WITHIN)?.execute(params![
-            ns.as_slice(),
-            n,
-            prefix,
-            length,
-            upper
-        ]),
-        None => {
-            c.prepare_cached(DELETE_RANGE_FROM)?
-                .execute(params![ns.as_slice(), n, prefix, length])
-        }
+        Some(upper) => candidate_statement(
+            c,
+            DELETE_RANGE_WITHIN,
+            &[&ns.as_slice(), &n, &prefix, &length, &upper],
+        )?
+        .raw_execute(),
+        None => candidate_statement(
+            c,
+            DELETE_RANGE_FROM,
+            &[&ns.as_slice(), &n, &prefix, &length],
+        )?
+        .raw_execute(),
     }
+    .map_err(|e| CandidateError::Other(db(e)))
 }
 
 /// Look one record up and hand its stored bytes, borrowed from the row, to `f`.
@@ -291,10 +301,19 @@ fn record(
 
 /// One FENCE or PREDICATE against the pre-mutation state (a condition on `GENERATION_NS` names the namespace whose
 /// generation record it reads: the plain lookup, since the record sits in that namespace).
-fn holds(c: &Connection, cond: &Cond<'_>) -> Result<bool, Fail> {
-    with_value(c, cond.namespace, cond.key, |current| {
-        Ok(slot::holds(cond.tag, cond.expected, current))
-    })
+fn holds(c: &Connection, cond: &Cond<'_>) -> Result<bool, CandidateError> {
+    let mut statement = candidate_statement(c, GET, &[&cond.namespace.as_slice(), &cond.key])?;
+    let mut rows = statement.raw_query();
+    let Some(row) = rows.next().map_err(db)? else {
+        return Ok(slot::holds(cond.tag, cond.expected, None));
+    };
+    // Reading existing data is not evidence that the candidate cannot fit.
+    let value = row
+        .get_ref(0)
+        .map_err(|_| corrupt())?
+        .as_blob()
+        .map_err(|_| corrupt())?;
+    Ok(slot::holds(cond.tag, cond.expected, Some(value)))
 }
 
 /// One opened dataset: its three facts and its connection.
@@ -729,7 +748,18 @@ impl Engine {
         }
         // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
         for fence in &c.head.fences {
-            if !holds(&tx, fence)? {
+            let held = match holds(&tx, fence) {
+                Ok(held) => held,
+                Err(error) => {
+                    return finish_candidate_error(
+                        tx,
+                        error,
+                        answer(wire::COMMIT_CAPACITY_REFUSED),
+                        out,
+                    )
+                }
+            };
+            if !held {
                 out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_FENCED))?;
                 return Ok(());
             }
@@ -742,7 +772,18 @@ impl Engine {
         };
         if verdict.is_none() {
             for predicate in &c.predicates {
-                if !holds(&tx, predicate)? {
+                let held = match holds(&tx, predicate) {
+                    Ok(held) => held,
+                    Err(error) => {
+                        return finish_candidate_error(
+                            tx,
+                            error,
+                            answer(wire::COMMIT_CAPACITY_REFUSED),
+                            out,
+                        )
+                    }
+                };
+                if !held {
                     verdict = Some(Verdict::Conflict);
                     break;
                 }
@@ -777,7 +818,17 @@ impl Engine {
             record(&tx, writer, index, seq, &fp, Verdict::Applied, now)?;
         }
         for m in &c.mutations {
-            apply(&tx, m)?;
+            match apply(&tx, m) {
+                Ok(()) => {}
+                Err(error) => {
+                    return finish_candidate_error(
+                        tx,
+                        error,
+                        answer(wire::COMMIT_CAPACITY_REFUSED),
+                        out,
+                    )
+                }
+            }
         }
         for (ns, next) in advances {
             put(&tx, wire::GENERATION_NS, &ns, &next.to_le_bytes())?;
@@ -789,33 +840,88 @@ impl Engine {
     }
 }
 
+/// Only candidate binding and PUT row construction retain native size identity. Static SQL preparation,
+/// existing-row reads, slot/generation bookkeeping and COMMIT do not enter this classifier.
+#[derive(Debug)]
+pub(crate) enum CandidateError {
+    Native(rusqlite::Error),
+    Other(Fail),
+}
+
+impl From<Fail> for CandidateError {
+    fn from(error: Fail) -> Self {
+        Self::Other(error)
+    }
+}
+
+fn candidate_statement<'a>(
+    c: &'a Connection,
+    sql: &str,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<rusqlite::CachedStatement<'a>, CandidateError> {
+    let mut statement = c.prepare_cached(sql).map_err(db)?;
+    for (index, value) in values.iter().enumerate() {
+        statement
+            .raw_bind_parameter(index + 1, *value)
+            .map_err(CandidateError::Native)?;
+    }
+    Ok(statement)
+}
+
+/// Called only before either COMMIT path. A failed explicit rollback stays failure even if Drop's
+/// best-effort cleanup later succeeds. A lost capacity output likewise does not deliver a decision.
+fn finish_candidate_error(
+    tx: Tx<'_>,
+    error: CandidateError,
+    answer: wire::Committed,
+    out: &mut impl Writer,
+) -> Result<(), Fail> {
+    match error {
+        CandidateError::Native(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) => {
+            tx.rollback()?;
+            out.put_pod(wire::tag::COMMITTED, &answer)?;
+            Ok(())
+        }
+        CandidateError::Native(e) => Err(db(e)),
+        CandidateError::Other(e) => Err(e),
+    }
+}
+
 /// One mutation's effect against the transaction's own state (a `DeleteRange` selects its keys now).
-fn apply(tx: &Connection, m: &Mut<'_>) -> Result<(), Fail> {
+fn apply(tx: &Connection, m: &Mut<'_>) -> Result<(), CandidateError> {
     match m.tag {
-        wire::MUTATION_PUT => put(tx, m.namespace, m.key, m.value),
-        wire::MUTATION_DELETE => tx
-            .prepare_cached(DELETE)
-            .and_then(|mut s| s.execute(params![m.namespace.as_slice(), m.key]))
-            .map(drop)
-            .map_err(db),
+        wire::MUTATION_PUT => {
+            let mut statement =
+                candidate_statement(tx, PUT, &[&m.namespace.as_slice(), &m.key, &m.value])?;
+            // The admitted records schema has no triggers or computed columns: this statement binds
+            // the candidate namespace/key/value and builds precisely its replacement record.
+            statement
+                .raw_execute()
+                .map(drop)
+                .map_err(CandidateError::Native)
+        }
+        wire::MUTATION_DELETE => {
+            candidate_statement(tx, DELETE, &[&m.namespace.as_slice(), &m.key])?
+                .raw_execute()
+                .map(drop)
+                .map_err(|e| CandidateError::Other(db(e)))
+        }
         // G1: the store's per-writer delete of every slot row. The decode guarantees a 16-byte writer prefix (G2).
         wire::MUTATION_DELETE_RANGE if m.namespace == wire::SLOT_NS => {
             let writer = <[u8; 16]>::try_from(m.key).map_err(|_| corrupt())?;
             tx.prepare_cached(SLOTS_CLOSE)
                 .and_then(|mut s| s.execute([writer.as_slice()]))
                 .map(drop)
-                .map_err(db)
+                .map_err(|e| CandidateError::Other(db(e)))
         }
         wire::MUTATION_DELETE_RANGE => {
             // SQLite cannot hold a key with a byte length above i64::MAX, so none can match.
             match i64::try_from(m.exact_length) {
-                Ok(length) => delete_range(tx, m.namespace, m.key, length)
-                    .map(drop)
-                    .map_err(db),
+                Ok(length) => delete_range(tx, m.namespace, m.key, length).map(drop),
                 Err(_) => Ok(()),
             }
         }
         // The decode admits only the three mutation tags.
-        _ => Err(corrupt()),
+        _ => Err(corrupt().into()),
     }
 }

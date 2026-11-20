@@ -29,5 +29,8 @@ mod engine_tests;
 #[path = "tests/migrate_tests.rs"]
 mod migrate_tests;
 #[cfg(test)]
+#[path = "tests/r0_rows_opaque.rs"]
+mod r0_rows_opaque;
+#[cfg(test)]
 #[path = "tests/settings_tests.rs"]
 mod settings_tests;
