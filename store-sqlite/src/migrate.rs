@@ -544,9 +544,11 @@ fn convert(
         );
         let mut st = c.prepare(&select).map_err(store)?;
         let mut rows = st.query([]).map_err(store)?;
+        let mut headed = false;
         while let Some(row) = rows.next().map_err(store)? {
             index += 1;
-            if index == 1 {
+            if !headed {
+                headed = true;
                 // The head first, before the table's first row: the table id, its role, its key-cell count, then
                 // the name of every cell that follows the table id in its rows (the 1.5.5 reference names: this
                 // store's columns are the reference's). A table with no row has no head: nothing reads one.
