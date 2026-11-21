@@ -536,20 +536,6 @@ fn convert(
             .iter()
             .filter_map(|p| table.columns.iter().position(|c| c == p))
             .collect();
-        // The head first: the table id, its role, its key-cell count, then the name of every cell that follows the
-        // table id in its rows (the 1.5.5 reference names: this store's columns are the reference's).
-        let mut head = vec![
-            Cell::Text(&table.name),
-            Cell::Int(i64::from(table.role)),
-            Cell::Int(i64::try_from(at.len()).unwrap_or(i64::MAX)),
-        ];
-        head.extend(table.columns.iter().map(|c| Cell::Text(c)));
-        key.clear();
-        key.push(table::HEAD);
-        cells::encode(&head[..1], &mut key);
-        value.clear();
-        cells::encode(&head, &mut value);
-        sink(table::HEAD, &key, &value)?;
         let select = format!(
             "SELECT {} FROM {} ORDER BY {}",
             columns.join(","),
@@ -560,6 +546,23 @@ fn convert(
         let mut rows = st.query([]).map_err(store)?;
         while let Some(row) = rows.next().map_err(store)? {
             index += 1;
+            if index == 1 {
+                // The head first, before the table's first row: the table id, its role, its key-cell count, then
+                // the name of every cell that follows the table id in its rows (the 1.5.5 reference names: this
+                // store's columns are the reference's). A table with no row has no head: nothing reads one.
+                let mut head = vec![
+                    Cell::Text(&table.name),
+                    Cell::Int(i64::from(table.role)),
+                    Cell::Int(i64::try_from(at.len()).unwrap_or(i64::MAX)),
+                ];
+                head.extend(table.columns.iter().map(|c| Cell::Text(c)));
+                key.clear();
+                key.push(table::HEAD);
+                cells::encode(&head[..1], &mut key);
+                value.clear();
+                cells::encode(&head, &mut value);
+                sink(table::HEAD, &key, &value)?;
+            }
             if skip(table::ROW, index - 1) {
                 continue;
             }
@@ -657,11 +660,10 @@ fn verify(c: &Connection, legacy: &[Legacy], emitted: &[u64; TAGS]) -> Result<[i
         let sql = format!("SELECT count(*) FROM {}", quoted(name));
         c.query_row(&sql, [], |r| r.get(0)).map_err(store)
     };
-    if heads != legacy.len() {
-        let what = format!(
-            "IMPORT holds {heads} legacy heads for {} legacy tables",
-            legacy.len()
-        );
+    let headed = per_table.iter().filter(|held| **held > 0).count();
+    if heads != headed {
+        let what =
+            format!("IMPORT holds {heads} legacy heads for {headed} legacy tables with rows");
         return Err(verify_text(table::HEAD, &what));
     }
     let mut source = [0i64; TAGS];
