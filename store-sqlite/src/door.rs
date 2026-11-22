@@ -123,6 +123,8 @@ impl Open for SqliteStore {
             .schema(SETTINGS_SCHEMA)
             .max_out(OUT_MAX)
             .ref_path("/db_path")
+            // A 1.5.5 bag may hold license_key as a secret reference; `open` drops the key (settings.rs).
+            .secret_path("/license_key")
             .ceiling_us(store::M_READ, METHOD_CEILING_US)
             .ceiling_us(store::M_SCAN, METHOD_CEILING_US)
             .ceiling_us(store::M_COMMIT, METHOD_CEILING_US)
