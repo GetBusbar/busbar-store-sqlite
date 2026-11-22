@@ -24,7 +24,7 @@ crate-type = ["rlib"]
 busbar-plugin-abi = { workspace = true }
 # `bundled` compiles SQLite from source so the plugin has no system libsqlite3 dependency at all.
 rusqlite = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
