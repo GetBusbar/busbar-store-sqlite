@@ -192,3 +192,30 @@ fn open_converts_a_1_5_5_file_in_place_and_poisons_the_old_open() {
         "1.5.5's own open fails at the stub"
     );
 }
+
+/// A 1.5.5 bag may carry `license_key` as a secret reference. Core's binder refuses a reference at a position the
+/// image does not declare (BUSBAR-9007, a stray secret), so the image declares `/license_key` as a D_SECRET_PATH;
+/// the open still drops the key. Core's migration marks that pointer legacy, and a mark off the image's secret
+/// paths is refused as config.
+#[test]
+fn a_license_key_secret_reference_in_a_1_5_5_bag_is_a_declared_secret_path() {
+    let scratch = Scratch::new("license-key-path");
+    let path = scratch.db();
+    let h = busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, FakeNeeds::new())
+        .unwrap_or_else(|refusal| panic!("the plugin image is admitted: {refusal:?}"));
+    h.mark_legacy("converted", &["/license_key"]);
+    let opened = h.open_converting(
+        "converted",
+        &bag(serde_json::json!({"license_key": {"env": "OBSOLETE"}}), &path),
+    );
+    assert!(opened.is_ok(), "open: {:?}", opened.err());
+    drop(opened);
+    let settled = h.settled("converted").expect("the open settles");
+    let kept: serde_json::Value =
+        serde_json::from_slice(settled.config_json.as_slice()).expect("settled JSON");
+    assert_eq!(
+        kept,
+        serde_json::json!({"db_path": path}),
+        "license_key is dropped"
+    );
+}
