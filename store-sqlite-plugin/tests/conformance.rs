@@ -206,7 +206,10 @@ fn a_license_key_secret_reference_in_a_1_5_5_bag_is_a_declared_secret_path() {
     h.mark_legacy("converted", &["/license_key"]);
     let opened = h.open_converting(
         "converted",
-        &bag(serde_json::json!({"license_key": {"env": "OBSOLETE"}}), &path),
+        &bag(
+            serde_json::json!({"license_key": {"env": "OBSOLETE"}}),
+            &path,
+        ),
     );
     assert!(opened.is_ok(), "open: {:?}", opened.err());
     drop(opened);
