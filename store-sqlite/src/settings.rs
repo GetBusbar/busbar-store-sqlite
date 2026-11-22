@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SQLite connection settings; validation never opens a database.
 
+use std::collections::BTreeMap;
+
 use busbar_plugin_abi::fail::{refused, Fail};
 
 /// The operator's settings, parsed and nothing more: validation runs this alone, before any database is opened.
@@ -137,11 +139,12 @@ fn config(text: String) -> Fail {
 }
 
 /// The typed reading v1.0.6 kept a number by: an unsigned whole number. A token written with a sign is not one,
-/// `-0` included, whatever value the JSON stack in this build gives it (a stack that keeps exact numbers reads
-/// `-0` as the integer 0; 1.5.5 read it as a float and used its default).
-fn whole(value: &serde_json::Value) -> Option<u64> {
+/// `-0` included. The sign is read from the token as written (`token`), never from the parsed value: a JSON stack
+/// that keeps exact numbers (`arbitrary_precision`) parses `-0` to the integer 0 and drops its sign; 1.5.5 read
+/// it as a float and used its default.
+fn whole(token: &serde_json::value::RawValue, value: &serde_json::Value) -> Option<u64> {
     match value {
-        serde_json::Value::Number(n) if !n.to_string().starts_with('-') => n.as_u64(),
+        serde_json::Value::Number(n) if !token.get().starts_with('-') => n.as_u64(),
         _ => None,
     }
 }
@@ -165,21 +168,32 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
     if bytes.trim_ascii().is_empty() {
         return defaults("{}");
     }
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|e| config(format!("invalid sqlite plugin config: {e}")))?;
-    let bag = match value {
-        serde_json::Value::Null => return defaults("{}"),
-        serde_json::Value::Object(bag) => bag,
-        other => {
-            return Err(config(format!(
-                "invalid sqlite plugin config: expected a JSON object, got {}",
-                json_type(&other)
-            )))
-        }
+    // Each value is kept as its token so `whole` sees the sign as written; keys sort and a repeated key keeps its
+    // last value, as a JSON object map does.
+    let bag: Option<BTreeMap<String, &serde_json::value::RawValue>> =
+        match serde_json::from_slice(bytes) {
+            Ok(bag) => bag,
+            // Not an object (or not JSON): name what it is. Reached only on a refusal.
+            Err(e) => {
+                return Err(config(
+                    match serde_json::from_slice::<serde_json::Value>(bytes) {
+                        Ok(other) if !other.is_object() => format!(
+                            "invalid sqlite plugin config: expected a JSON object, got {}",
+                            json_type(&other)
+                        ),
+                        _ => format!("invalid sqlite plugin config: {e}"),
+                    },
+                ))
+            }
+        };
+    let Some(bag) = bag else {
+        return defaults("{}");
     };
     let (mut kept, mut lines) = (serde_json::Map::new(), Vec::new());
-    for (key, value) in bag {
-        let (keep, line) = match (key.as_str(), whole(&value)) {
+    for (key, token) in bag {
+        let value: serde_json::Value = serde_json::from_str(token.get())
+            .map_err(|e| config(format!("invalid sqlite plugin config: {e}")))?;
+        let (keep, line) = match (key.as_str(), whole(token, &value)) {
             ("db_path", _) => (Some(value), None),
             ("input_budget_bytes", _) => (Some(value), None),
             ("busy_timeout_ms", Some(0..=MAX_BUSY_MS)) => (Some(value), None),
