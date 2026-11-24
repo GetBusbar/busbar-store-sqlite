@@ -243,6 +243,14 @@ fn native_capacity_drop_cleanup_cannot_replace_failed_explicit_rollback() {
 #[test]
 fn native_capacity_static_statement_toobig_is_not_candidate_capacity() {
     let e = engine();
+    // Warm BEGIN IMMEDIATE, COMMIT, the PUT path and (through a replay, which rolls back) ROLLBACK, so the limit
+    // below fails a statement inside the transaction (the first DELETE's preparation), not BEGIN or the cleanup.
+    for _ in 0..2 {
+        assert_eq!(
+            code(&e, &candidate(1, 1, vec![put(b"small", b"value")])),
+            wire::COMMIT_APPLIED
+        );
+    }
     let before = snapshot(&e);
     let old = e
         .connection()
@@ -255,7 +263,10 @@ fn native_capacity_static_statement_toobig_is_not_candidate_capacity() {
             .expect_err("native SQL text exceeds the limit");
         assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
     }
-    assert!(try_commit(&e, &candidate(1, 1, vec![put(b"small", b"value")])).is_err());
+    // DELETE was never prepared: its preparation hits the limit inside the transaction, after the slot and
+    // generation reads. A static statement's TooBig is FAILED, never a COMMITTED capacity answer.
+    let delete = candidate(2, 2, vec![Mutation::Delete(NS, b"small".to_vec())]);
+    assert!(try_commit(&e, &delete).is_err());
     e.connection()
         .set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, old)
         .unwrap();

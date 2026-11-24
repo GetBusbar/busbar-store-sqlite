@@ -41,7 +41,7 @@ pub struct SqliteStore {
 }
 
 /// The refusal or failure a data-step or open error text stands for (the text's leading word names the class).
-fn fail_of(text: String) -> Fail {
+pub(crate) fn fail_of(text: String) -> Fail {
     let word = text.split([':', ' ']).next().unwrap_or_default();
     match word {
         "LIVE_WRITER" => Fail::refused_because(refused::R_CONFLICT, text),
@@ -123,7 +123,9 @@ impl Open for SqliteStore {
 
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         // No endpoint: the store dials nothing (TRANSPORT-SECURITY-POLICY §5: a local file).
-        settings::settle(config).map(drop)
+        // A db_path spelling open refuses (`mode=ro`, a VFS or locking override) is refused here too, with no I/O:
+        // resolving the location is open's.
+        settings::settle(config)?.settings.check_location()
     }
 
     fn describe(d: &mut Describe<'_>) {

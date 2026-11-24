@@ -27,7 +27,7 @@ use rusqlite::{params, Connection};
 use crate::schema::{self, PHYSICAL_VERSION};
 use crate::settings::Settings;
 
-/// Maximum encoded reply, shared with the door admission limit.
+/// Maximum encoded reply, shared with the door's declared answer bound (`max_out`).
 pub(crate) const OUT_MAX: usize = 16 << 20;
 
 /// A source of nonzero 16-byte identities (`h.random`).

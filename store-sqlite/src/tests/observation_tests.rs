@@ -46,3 +46,36 @@ fn observation_pins_the_deferred_wal_snapshot() {
     drop(reader);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// TIME_NOT_BEFORE is an inclusive lower bound and TIME_BEFORE an exclusive upper bound (the store kind's
+/// `TimeGuard`), pinned at the boundary second with a fixed observation.
+#[test]
+fn the_time_guard_bounds_are_inclusive_below_and_exclusive_above() {
+    use busbar_plugin_abi::store as wire;
+    let guard = |flags, not_before, before| wire::TimeGuard {
+        flags,
+        _r: 0,
+        not_before,
+        before,
+    };
+    let lower = guard(wire::TIME_NOT_BEFORE, 100, 0);
+    assert!(!super::permits(&lower, 99).unwrap());
+    assert!(
+        super::permits(&lower, 100).unwrap(),
+        "not_before itself is admitted"
+    );
+    let upper = guard(wire::TIME_BEFORE, 0, 100);
+    assert!(super::permits(&upper, 99).unwrap());
+    assert!(
+        !super::permits(&upper, 100).unwrap(),
+        "before itself is refused"
+    );
+    assert!(
+        super::permits(&guard(0, 500, 1), 7).unwrap(),
+        "zero flags leave both open"
+    );
+    assert!(
+        super::permits(&guard(0x4, 0, 0), 7).is_err(),
+        "an unknown flag is malformed"
+    );
+}

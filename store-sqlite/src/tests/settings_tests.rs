@@ -258,3 +258,61 @@ fn input_budget_bytes_declares_the_unsigned_integer_token_that_settle_reads() {
         assert!(settle(bag).is_err(), "{}", String::from_utf8_lossy(bag));
     }
 }
+
+/// The data step's leading word chooses the answer class core acts on at open (retry, refuse, report).
+#[test]
+fn each_data_step_word_maps_to_its_answer_class() {
+    use busbar_plugin_abi::fail::{failed, refused};
+    use busbar_plugin_abi::types::Status;
+    for (text, status, code) in [
+        ("LIVE_WRITER: held", Status::REFUSED, refused::R_CONFLICT),
+        ("NEWER: format 9", Status::REFUSED, refused::R_VERSION),
+        ("UNSUPPORTED: format 1", Status::REFUSED, refused::R_VERSION),
+        ("UNKNOWN: foreign", Status::REFUSED, refused::R_VERSION),
+        ("CONFIG: gate", Status::REFUSED, refused::R_CONFIG),
+        ("VERIFY: R0 table 2", Status::FAILED, failed::F_INTERNAL),
+        ("STORE: io", Status::FAILED, failed::F_UNAVAILABLE),
+    ] {
+        let fail = crate::door::fail_of(text.to_owned());
+        assert_eq!((fail.status(), fail.code()), (status, code), "{text}");
+        assert_eq!(fail.text(), text, "the text is carried unchanged");
+    }
+}
+
+/// `check` refuses a db_path spelling `open` refuses (README: the plugin refuses `mode=ro`), so validation and boot
+/// agree. `check` needs a host, so this pins the refusal `check` forwards and the source that forwards it.
+#[test]
+fn check_refuses_the_db_path_spellings_open_refuses() {
+    for path in [
+        "file:/tmp/busbar-check.db?mode=ro",
+        "file:/tmp/busbar-check.db?vfs=unix-none",
+        "file:/tmp/busbar-check.db?cache=shared",
+    ] {
+        let bag = serde_json::json!({ "db_path": path }).to_string();
+        let settings = settle(bag.as_bytes())
+            .expect("the bag itself settles")
+            .settings;
+        for fail in [
+            settings.check_location().expect_err("check refuses it"),
+            settings.location().err().expect("open refuses it"),
+        ] {
+            assert_eq!(
+                fail.code(),
+                busbar_plugin_abi::fail::refused::R_CONFIG,
+                "{path}"
+            );
+        }
+    }
+    let door = include_str!("../door.rs");
+    let check = &door[door.find("fn check(").expect("check")..];
+    let check = &check[..check.find("fn describe(").expect("describe follows")];
+    assert!(
+        check.contains(".check_location()") && !check.contains(".location()"),
+        "check validates the spelling, with no file-system access"
+    );
+    // A location that cannot be resolved on the validating host is not a check refusal; open reports it.
+    let missing = serde_json::json!({ "db_path": "/nonexistent-busbar-dir/x/gov.db" }).to_string();
+    let settings = settle(missing.as_bytes()).unwrap().settings;
+    assert!(settings.check_location().is_ok());
+    assert!(settings.location().is_err(), "open reports it");
+}

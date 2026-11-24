@@ -29,6 +29,14 @@ impl Settings {
             }
         })
     }
+
+    /// The spelling of `db_path` alone, with no file-system access (`check`): a location `open` refuses as unsupported
+    /// is refused here with the same text; resolving it is `open`'s.
+    pub(crate) fn check_location(&self) -> Result<(), Fail> {
+        crate::schema::parsed_path(std::path::Path::new(&self.db_path))
+            .map(drop)
+            .map_err(|_| config("db_path names an unsupported SQLite location".into()))
+    }
 }
 
 const DEFAULT_DB_PATH: &str = "busbar-governance.db";

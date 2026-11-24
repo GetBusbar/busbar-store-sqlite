@@ -747,3 +747,19 @@ fn unsupported_uri_cannot_migrate_a_legacy_file() {
         .starts_with("CONFIG:"));
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+/// A foreign file with its own `meta` table (other columns) has no marker: it is refused UNKNOWN, never FAILED as a
+/// data-step outage, and nothing is written.
+#[test]
+fn a_foreign_meta_table_without_the_marker_columns_is_unknown() {
+    let path = scratch(RECOVERABLE).with_file_name("foreign.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE meta(name TEXT, data TEXT); INSERT INTO meta VALUES('a','b');")
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut never = |_: u64| -> Result<(), String> { panic!("a foreign file asks no gate") };
+    let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
+    assert!(refusal.starts_with("UNKNOWN"), "{refusal}");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+}
