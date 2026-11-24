@@ -647,6 +647,12 @@ impl Engine {
             rows.push((key_len, tail));
             used += size;
         }
+        // The staged rows and generation now own the entire page. Other operations can use
+        // the connection while the reply is written and each secure row buffer is wiped.
+        drop(cursor);
+        drop(stmt);
+        drop(tx);
+        drop(c);
         if more && rows.is_empty() {
             return Err(invalid(
                 "one row is larger than the scan's max_bytes, so no page can hold it",

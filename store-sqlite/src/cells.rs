@@ -104,13 +104,15 @@ pub(crate) fn value(cells: &[Cell<'_>]) -> Vec<u8> {
     out
 }
 
-/// Every cell of `bytes`, which must be a whole run of well-formed cells.
+/// Visit every cell of `bytes`, which must be a whole run of well-formed cells.
 ///
 /// # Errors
 /// [`Malformed`]: a head that is not a cell's, a reserved word that is not zero, a length that does not fit,
 /// non-zero padding, a non-UTF-8 text, or trailing bytes.
-pub(crate) fn decode(mut bytes: &[u8]) -> Result<Vec<Cell<'_>>, Malformed> {
-    let mut cells = Vec::new();
+pub(crate) fn visit<'a>(
+    mut bytes: &'a [u8],
+    mut accept: impl FnMut(Cell<'a>),
+) -> Result<(), Malformed> {
     while !bytes.is_empty() {
         let tag = u16::from_le_bytes(word::<2>(bytes, 0)?);
         let reserved = u16::from_le_bytes(word::<2>(bytes, 2)?);
@@ -131,7 +133,7 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Vec<Cell<'_>>, Malformed> {
         }
         let tail = &body[8..];
         let scalar = || -> Result<[u8; 8], Malformed> { tail.try_into().map_err(|_| Malformed) };
-        cells.push(match kind {
+        accept(match kind {
             wire::CELL_NULL if tail.is_empty() => Cell::Null,
             wire::CELL_INT => Cell::Int(i64::from_le_bytes(scalar()?)),
             wire::CELL_REAL => Cell::Real(u64::from_le_bytes(scalar()?)),
@@ -141,6 +143,13 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Vec<Cell<'_>>, Malformed> {
         });
         bytes = &bytes[padded..];
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Cell<'_>>, Malformed> {
+    let mut cells = Vec::new();
+    visit(bytes, |cell| cells.push(cell))?;
     Ok(cells)
 }
 
