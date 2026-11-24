@@ -617,8 +617,8 @@ impl Engine {
         let mut cursor = stmt
             .query(params![head.namespace.as_slice(), bound])
             .map_err(db)?;
-        let mut rows: Vec<(SecureVec, SecureVec)> = Vec::new();
-        rows.try_reserve(max_rows.min(256)).map_err(|_| limit())?;
+        // SCAN_DONE precedes the rows, so stage each key and value together as the ROW tail.
+        let mut rows: Vec<(u32, SecureVec)> = Vec::new();
         let mut used = 0usize;
         let mut more = false;
         while let Some(row) = cursor.next().map_err(db)? {
@@ -646,11 +646,11 @@ impl Engine {
                 break;
             }
             rows.try_reserve(1).map_err(|_| limit())?;
-            let mut held_key = SecureVec::with_capacity(key.len()).map_err(|_| limit())?;
-            held_key.extend(key).map_err(|_| limit())?;
-            let mut held_value = SecureVec::with_capacity(value.len()).map_err(|_| limit())?;
-            held_value.extend(value).map_err(|_| limit())?;
-            rows.push((held_key, held_value));
+            let key_len = u32::try_from(key.len()).map_err(|_| limit())?;
+            let mut tail = SecureVec::with_capacity(size).map_err(|_| limit())?;
+            tail.extend(key).map_err(|_| limit())?;
+            tail.extend(value).map_err(|_| limit())?;
+            rows.push((key_len, tail));
             used += size;
         }
         if more && rows.is_empty() {
@@ -670,16 +670,12 @@ impl Engine {
                 generation: g,
             },
         )?;
-        let mut scratch = SecureVec::new();
-        for (key, value) in &rows {
-            slot::write_row(out, &mut scratch, key, value).map_err(|e| match e {
-                slot::RowErr::Full(e) => Fail::from(e),
-                slot::RowErr::Size | slot::RowErr::Allocation => limit(),
-            })?;
-        }
-        if more {
-            let last = rows.last().ok_or_else(corrupt)?;
-            out.put(wire::tag::NEXT, &last.0)?;
+        let count = rows.len();
+        for (i, (key_len, tail)) in rows.into_iter().enumerate() {
+            out.put_pod_tail(wire::tag::ROW, &wire::RowRec { key_len, _r: 0 }, &tail)?;
+            if more && i + 1 == count {
+                out.put(wire::tag::NEXT, &tail[..key_len as usize])?;
+            }
         }
         Ok(())
     }
@@ -698,19 +694,12 @@ impl Engine {
             slot::PrepareErr::Allocation => limit(),
             slot::PrepareErr::Commit(CommitErr::Refused) => invalid("a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0"),
         })?;
-        // Prepare namespace metadata before taking SQLite's database-wide writer lock. Only the
-        // exclusive entries advance generations, after the earlier M1 verdict checks below.
-        let plan = slot::try_prelude_order(
-            c.head
-                .fences
+        // BEGIN IMMEDIATE locks the entire database. Only mutated namespaces need a
+        // per-namespace entry, to advance each generation once after the verdict checks.
+        let mutated_namespaces = slot::try_prelude_order(
+            c.mutations
                 .iter()
-                .chain(&c.predicates)
-                .map(|c| (&c.namespace, c.key, slot::Use::Condition))
-                .chain(
-                    c.mutations
-                        .iter()
-                        .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
-                ),
+                .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
         )
         .map_err(|_| limit())?;
         // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
@@ -803,15 +792,15 @@ impl Engine {
             return Ok(());
         }
         // Step 5: every namespace's next generation, checked before any effect.
-        let mut advances: Vec<([u8; 16], u64)> = Vec::new();
-        for ns in plan
-            .iter()
-            .filter_map(|(ns, exclusive)| exclusive.then_some(*ns))
-        {
+        let mut advances = Vec::new();
+        advances
+            .try_reserve_exact(mutated_namespaces.len())
+            .map_err(|_| limit())?;
+        for &(ns, _) in &mutated_namespaces {
             let next = generation(&tx, ns)?
                 .checked_add(1)
                 .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
-            stage(&mut advances, (ns, next))?;
+            advances.push(next);
         }
         // Step 6: the slot record, then the effects, then the generations, all in this transaction.
         if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
@@ -830,7 +819,7 @@ impl Engine {
                 }
             }
         }
-        for (ns, next) in advances {
+        for ((ns, _), next) in mutated_namespaces.into_iter().zip(advances) {
             put(&tx, wire::GENERATION_NS, &ns, &next.to_le_bytes())?;
         }
         // A COMMIT error can be ambiguous. Never turn it into a false refusal: it is FAILED, and core reads back.
