@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! MIGRATE-ON-BOOT §5 for SQLite (the settings bag rule is `settings::settle`). [`run`] is the data step
+//! MIGRATE-ON-BOOT §5 for SQLite (the settings bag rule is `settings::settle`). [`run_location`] is the data step
 //! `open` runs first: one marker read on the current path; else the 1.5.5 structure check and the recoverable count on a read-only connection, the journal-mode probe
 //! (live-writer check and lock in one), then one `BEGIN EXCLUSIVE` transaction: re-detect,
 //! recount, native DDL, R0 rows into IMPORT, verify both ways, SUMMARY, the 1.5.5 tables kept as
@@ -171,11 +171,23 @@ const LIVE: &str = "LIVE_WRITER: another process holds this SQLite file open (a 
 
 /// The data step on the file at `path`. `env.gate` is asked for the count of recoverable credentials
 /// before anything is written; its refusal is returned unchanged.
+#[cfg(test)]
 pub(crate) fn run(path: &str, env: &mut Env<'_>, hooks: &Hooks<'_>) -> Result<Arm, String> {
-    if path == ":memory:" {
+    let location = crate::schema::configured_path(Path::new(path)).map_err(|_| {
+        "CONFIG: db_path names an unsupported or unavailable SQLite location".to_owned()
+    })?;
+    run_location(&location, env, hooks)
+}
+
+pub(crate) fn run_location(
+    location: &crate::schema::Location,
+    env: &mut Env<'_>,
+    hooks: &Hooks<'_>,
+) -> Result<Arm, String> {
+    let file = &location.path;
+    if file == Path::new(":memory:") {
         return Ok(Arm::Ephemeral);
     }
-    let file = Path::new(path);
     let (mut admitted, mut attempt) = (0, 0);
     loop {
         attempt += 1;

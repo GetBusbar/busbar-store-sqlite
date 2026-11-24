@@ -14,6 +14,19 @@ pub struct Settings {
     pub busy_timeout_ms: u64,
 }
 
+impl Settings {
+    pub(crate) fn location(&self) -> Result<crate::schema::Location, Fail> {
+        crate::schema::configured_path(std::path::Path::new(&self.db_path)).map_err(|error| {
+            match error {
+                crate::schema::Error::Unsupported => {
+                    config("db_path names an unsupported SQLite location".into())
+                }
+                _ => Fail::failed(busbar_plugin_abi::fail::failed::F_UNAVAILABLE),
+            }
+        })
+    }
+}
+
 const DEFAULT_DB_PATH: &str = "busbar-governance.db";
 const DEFAULT_BUSY_MS: u64 = 5000;
 const BAD_CONFIG: &str = "invalid sqlite plugin config";

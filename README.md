@@ -51,10 +51,11 @@ bag first: a 1.5.5 bag keeps `db_path` and a whole-number `busy_timeout_ms` (cla
 log line), keeps `input_budget_bytes`, and drops every other key with one log line naming it; the canonical
 bag is stated back to core, and a canonical bag is a fixed point. It then reads one marker in the file: a
 current file is opened with nothing written. A busbar 1.5.5 file is converted in place in one exclusive
-transaction (every row of every 1.5.5 table is copied, cell for cell and with no meaning attached, as an
-opaque legacy row (table, then cells) under the import namespace for core to read; core's migration gives
-the rows their meaning; the 1.5.5 tables are kept
-as `busbar155_*`, and a stub makes a 1.5.5 open fail), after the host's recoverable-credential gate admits
+transaction (credentials, store revision, denylist and audit rows use their defined R0 column
+projections; keys, usage windows and usage metering are copied cell for cell as opaque legacy
+rows with table-role and column metadata under the import namespace for core to read. The
+`store_meta` schema bookkeeping is retained but is not imported. Core's migration gives the
+imported records their meaning; the 1.5.5 tables are kept as `busbar155_*`, and a stub makes a 1.5.5 open fail), after the host's recoverable-credential gate admits
 it. A file written by a newer build is refused (`NEWER`), a pre-release 1.6 file (physical format 1 or 2) is
 refused with the receipt-era explanation, another SQLite file is refused as unknown, and a live 1.5.5 process
 holding the file is refused (`LIVE_WRITER`); nothing is written in any refusal.
@@ -76,8 +77,9 @@ store:
 
 | Setting | Required | Default | Notes |
 |---|---|---|---|
-| `db_path` | no | `busbar-governance.db` | Path to the SQLite database file, or a `file:` URI naming one (created `0600` like a plain path; only `mode=rw`, `mode=rwc`, `mode=memory` and `cache=private` are accepted for writable runtime access; locking/VFS overrides and shared-cache aliases are refused; missing `mode=rw` files are an open error, and `mode=ro` can be inspected but cannot acquire writable runtime authority). `:memory:` (or a `file:` URI with `mode=memory`) opens an in-process, non-durable database: everything, including `op_id` dedupe receipts and redeemed single-use tokens, is lost on restart. The opened store reports itself ephemeral, so busbar's boot-time ephemeral-store warning fires for it. |
-| `busy_timeout_ms` | no | `5000` | SQLite's `busy_timeout`, in milliseconds. `0` is accepted (a deliberate "never retry, fail fast on any contention" setting); a negative value, or one above 25000 (kept under core's 30 s store call budget), is rejected as a config error. |
+| `db_path` | no | `busbar-governance.db` | Path to the SQLite database file, or a `file:` URI naming one (created `0600` like a plain path; only `mode=rw`, `mode=rwc`, `mode=memory` and `cache=private` are accepted for writable runtime access; locking/VFS overrides and shared-cache aliases are refused; missing `mode=rw` files are an open error, and the plugin refuses `mode=ro`). `:memory:` (or a `file:` URI with `mode=memory`) opens an in-process, non-durable database: everything, including `op_id` dedupe receipts and redeemed single-use tokens, is lost on restart. The plugin logs an explicit WARN when opening a memory database. The ABI info response still declares the static `DUR_LOCAL` durability value; it does not report memory stores as ephemeral. |
+| `busy_timeout_ms` | no | `5000` | SQLite's `busy_timeout`, in milliseconds. `0` is accepted (a deliberate "never retry, fail fast on any contention" setting). An unsigned whole-number token above 25000 is clamped to 25000 (under core's 30 s store call budget), with a WARN. Other non-null values, including negatives, `-0`, fractions and strings, are dropped with a WARN and use the default. |
+| `input_budget_bytes` | no | host admission only | Positive integer fitting the platform's `usize`; limits the input bytes accepted by one store entry. `null`, zero and invalid types are refused. |
 
 **`db_path` must be an explicit absolute path in any real deployment.** The
 `busbar-governance.db` default is resolved relative to the engine
@@ -93,31 +95,27 @@ notices the records are missing. The default file name is kept from
 absolute path (e.g. `/var/lib/busbar/governance.db`, as in the example
 below) in production.
 
-Any other setting is refused, naming the accepted ones, so a typo such as
-`dbpath` cannot quietly open the default file; a settings value that is not
-a JSON object (other than empty or `null`) is refused too. The former ignored
-`license_key` setting has no SQLite behavior and is no longer accepted.
-Existing configurations must pass through the coordinated upgrade migration,
-which removes this obsolete setting before runtime settings validation.
+Settings settlement runs during both `check` and `open`. Unknown keys, including the
+obsolete `license_key`, are removed. During `open`, each removal or conversion is
+logged at WARN; `open` returns
+the canonical settings bag to core. A typo such as `dbpath` therefore leaves
+`db_path` absent and opens the default file. Empty input and JSON `null` are treated
+as an empty bag; malformed JSON and other non-object values are refused.
 
-A `db_path`/`busy_timeout_ms` key that is *present* in the config but
-the wrong JSON type (a number for `db_path`, a string for
-`busy_timeout_ms`, etc.) — or a negative `busy_timeout_ms` — is a config
-error and `open` fails loudly — it is never silently replaced with the
-default. An *absent* key falls back to its default, and so does a key
-whose value is an explicit JSON `null`: `null` is read as absent (the
-behaviour this plugin has always had). A template variable that renders
-`db_path` as `null` therefore opens the default relative path, which is
-one more reason to set it explicitly.
+A present `db_path` must be a nonblank string or `null`; a wrong type or blank
+string is a config error. Missing or explicit `null` values for `db_path` and
+`busy_timeout_ms` use their defaults. In particular, a template that renders
+`db_path` as `null` opens the default relative path. `input_budget_bytes`, when
+present, must be a positive integer; it does not accept `null`.
 
 ## Build
 
 Needs a Rust toolchain ([rustup](https://rustup.rs)). No sibling busbar
-checkout is needed to build or unit-test; only the end-to-end tests need one
-(see [Dependencies](#dependencies) below).
+checkout is needed to build or run the tests (see [Dependencies](#dependencies) below).
 
 ```sh
-cargo build --release      # cdylib: target/release/libbusbar_store_sqlite_plugin.{so,dylib}
+cargo build --release -p busbar-store-sqlite-plugin --lib --features dropped-in
+                          # cdylib: target/release/libbusbar_store_sqlite_plugin.{so,dylib}
 cargo test                 # native persistence, historical readers and loader conformance
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
@@ -125,12 +123,17 @@ cargo fmt --all -- --check
 
 ### Dependencies
 
-The only busbar crate this repo names is `busbar-contract` (plus
-`busbar-plugin-loader`, dev-only, for native conformance and migration tests),
-as a **git dependency** on [busbar](https://github.com/GetBusbar/busbar)
-pinned to the rev in field 1 of `.busbar-ref`. No sibling checkout is needed
-to build or unit-test. Native conformance tests load the linked door and built cdylib
-through the loader. Build the plugin library before running dropped-in tests.
+The runtime SDK is `busbar-plugin-abi`; `busbar-plugin-test` is the dev-only
+safe test host. Both are git dependencies on [busbar](https://github.com/GetBusbar/busbar),
+pinned to the revision in field 1 of `.busbar-ref`. No sibling checkout is needed.
+Third-party dependency tables record their own source revisions in `Cargo.toml`;
+those provenance revisions can differ from the runtime SDK pin. The plugin keeps
+its own `Cargo.lock`.
+
+Native conformance tests load the linked door and the built cdylib through the
+safe test host. Build the plugin library with `--features dropped-in` before
+running dropped-in tests; the feature is off by default and enables the
+`busbar_plugin` export.
 
 ### Pack and sign
 
@@ -140,7 +143,7 @@ Once built, the cdylib is packed and signed like any other busbar plugin
 in busbar for the full reference. In short:
 
 ```sh
-BUSBAR_SIGN_KEY=<signing key> busbar-plugin-pack pack \
+BUSBAR_SIGN_KEY='<signing key>' busbar-plugin-pack pack \
     --lib target/release/libbusbar_store_sqlite_plugin.so \
     --name busbar-store-sqlite-plugin --alias sqlite --kind store \
     --version 1.6.0 --publisher busbar \
@@ -169,7 +172,8 @@ for the full store config reference.
 `cargo test` runs native primitive regressions, bounded historical reader/export tests,
 settings validation, and linked/dropped loader conformance. The loader tests reopen
 the same dataset and independently inspect the physical schema. Build the plugin
-library first, or set `BUSBAR_PLUGIN_CDYLIB` to the built artifact.
+library first with `--features dropped-in`, then set `BUSBAR_PLUGIN_CDYLIB` to the
+built artifact to exercise dropped-in conformance.
 
 ## License
 
