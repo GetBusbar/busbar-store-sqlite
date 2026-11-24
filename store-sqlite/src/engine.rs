@@ -164,12 +164,6 @@ fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
     Ok(lower && upper)
 }
 
-fn stage<T>(into: &mut Vec<T>, item: T) -> Result<(), Fail> {
-    into.try_reserve(1).map_err(|_| limit())?;
-    into.push(item);
-    Ok(())
-}
-
 /// The least BLOB above every BLOB that starts with `prefix`, written into `out`; `None` when no such bound exists
 /// (empty or all-0xFF prefix) or it does not fit `out`.
 fn successor<'a>(prefix: &[u8], out: &'a mut [u8; BOUND]) -> Option<&'a [u8]> {
@@ -207,12 +201,11 @@ pub(crate) fn delete_range(
 
 /// Look one record up and hand its stored bytes, borrowed from the row, to `f`.
 fn with_value<T>(
-    c: &Connection,
+    statement: &mut rusqlite::Statement<'_>,
     ns: [u8; 16],
     key: &[u8],
     f: impl FnOnce(Option<&[u8]>) -> Result<T, Fail>,
 ) -> Result<T, Fail> {
-    let mut statement = c.prepare_cached(GET).map_err(db)?;
     let mut rows = statement.query(params![ns.as_slice(), key]).map_err(db)?;
     let Some(row) = rows.next().map_err(db)? else {
         return f(None);
@@ -227,7 +220,8 @@ fn with_value<T>(
 
 /// The generation of `ns`: the nonzero record `commit` keeps for it, or 0 when it was never mutated.
 fn generation(c: &Connection, ns: [u8; 16]) -> Result<u64, Fail> {
-    with_value(c, wire::GENERATION_NS, &ns, |v| {
+    let mut statement = c.prepare_cached(GET).map_err(db)?;
+    with_value(&mut statement, wire::GENERATION_NS, &ns, |v| {
         let Some(v) = v else {
             return Ok(0);
         };
@@ -357,10 +351,8 @@ impl Engine {
             }
         }
         let mut c = Connection::open(name).map_err(db)?;
-        c.busy_timeout(std::time::Duration::from_millis(
-            u64::try_from(settings.busy_timeout_ms).unwrap_or(0),
-        ))
-        .map_err(db)?;
+        c.busy_timeout(std::time::Duration::from_millis(settings.busy_timeout_ms))
+            .map_err(db)?;
         let tx = c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(db)?;
@@ -402,15 +394,11 @@ impl Engine {
                 ));
             }
             let mut ids = [[0; 16]; 3];
-            for (i, k) in ["dataset", "atomic_domain", "clock_authority"]
-                .iter()
-                .enumerate()
-            {
-                let v: Vec<u8> = tx
-                    .query_row("SELECT value FROM meta WHERE key=?1", [k], |r| r.get(0))
+            for (id, key) in ids.iter_mut().zip(schema::IDENTITY_KEYS) {
+                *id = tx
+                    .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
                     .map_err(|_| corrupt())?;
-                ids[i] = v.try_into().map_err(|_| corrupt())?;
-                if ids[i] == [0; 16] {
+                if *id == [0; 16] {
                     return Err(corrupt());
                 }
             }
@@ -534,7 +522,9 @@ impl Engine {
             if rec.tag != wire::tag::ADDRESS {
                 return Err(RecErr::Unknown(rec.tag).into());
             }
-            stage(&mut addresses, rec.pod_tail::<wire::AddressRec>()?)?;
+            let address = rec.pod_tail::<wire::AddressRec>()?;
+            addresses.try_reserve(1).map_err(|_| limit())?;
+            addresses.push(address);
         }
         self.bind(head.dataset)?;
         let mut c = self.guard()?;
@@ -551,8 +541,12 @@ impl Engine {
             return Ok(());
         }
         out.put_pod(wire::tag::READ_DONE, &done(wire::READ_VALUES))?;
-        for (address, key) in &addresses {
-            with_value(&tx, address.namespace, key, |value| {
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let mut statement = tx.prepare_cached(GET).map_err(db)?;
+        for (address, key) in addresses {
+            with_value(&mut statement, address.namespace, key, |value| {
                 match value {
                     Some(value) => out.put_pod_tail(
                         wire::tag::VALUE,

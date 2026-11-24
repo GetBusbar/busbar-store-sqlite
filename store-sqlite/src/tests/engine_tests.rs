@@ -7,7 +7,7 @@
 
 use crate::engine::Engine;
 use crate::schema::PHYSICAL_VERSION;
-use crate::settings::Settings;
+use crate::settings::{settle, Settings};
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::records::{Rec, Records, Reply, Writer};
 use busbar_plugin_abi::store as wire;
@@ -28,7 +28,9 @@ fn engine() -> Engine {
 }
 
 fn engine_with(budget: usize) -> Engine {
-    let settings = Settings::parse(r#"{"db_path":":memory:"}"#).expect("settings");
+    let settings = settle(br#"{"db_path":":memory:"}"#)
+        .expect("settings")
+        .settings;
     Engine::open(&settings, budget, &mut identities()).expect("opens")
 }
 
@@ -921,7 +923,13 @@ impl Scratch {
     }
     fn settings(&self) -> Settings {
         let path = self.0.join("native.db");
-        Settings::parse(&serde_json::json!({ "db_path": path }).to_string()).expect("settings")
+        settle(
+            serde_json::json!({ "db_path": path })
+                .to_string()
+                .as_bytes(),
+        )
+        .expect("settings")
+        .settings
     }
 }
 

@@ -15,7 +15,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::schema::{PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION, SLOT_ERA_VERSION};
+use crate::schema::{
+    quoted, IDENTITY_KEYS, PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION,
+    SLOT_ERA_VERSION,
+};
 
 /// One step of the SUMMARY digest chain: the chain value, then a row's key and value, to the next value.
 pub(crate) type Chain<'a> = dyn FnMut(&[u8; 32], &[u8], &[u8]) -> Result<[u8; 32], String> + 'a;
@@ -86,6 +89,8 @@ const ROWS: [(u8, &str, &str, &str); 4] = [
 
 /// The store's own bookkeeping table (its schema version): kept as `busbar155_*`, copied to nobody.
 const BOOKKEEPING: &str = "store_meta";
+const INSERT_RECORD: &str = "INSERT INTO records VALUES(?1,?2,?3)";
+const LEGACY_VERSION: i64 = 6;
 
 /// One 1.5.5 table copied as legacy rows: its name, its columns in table order, its primary-key columns.
 struct Legacy {
@@ -158,11 +163,6 @@ fn legacy_tables() -> Result<Vec<Legacy>, String> {
         });
     }
     Ok(out)
-}
-
-/// A schema identifier, quoted.
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 const LIVE: &str = "LIVE_WRITER: another process holds this SQLite file open (a running busbar \
@@ -274,7 +274,7 @@ fn detect(c: &Connection) -> Result<Option<Arm>, String> {
         .map_err(store)?;
     match version {
         0 if names.is_empty() => Ok(Some(Arm::Fresh)),
-        6 => {
+        LEGACY_VERSION => {
             let reference = reference().and_then(|m| structure(&m).map_err(store))?;
             let found = structure(c).map_err(store)?;
             let at = found.iter().zip(&reference).position(|(a, b)| a != b);
@@ -435,15 +435,17 @@ fn transact(
     let source = verify(conn, &legacy, &emitted)?;
     // SUMMARY: the versions, then per tag 1..=LAST `source_rows`, `emitted`, `consumed` (0); the headless cells
     // (none: the store groups nothing), `ignored` (0) and the digest.
-    let mut summary = vec![Cell::Int(6), Cell::Int(i64::from(PHYSICAL_VERSION))];
+    let mut summary = vec![
+        Cell::Int(LEGACY_VERSION),
+        Cell::Int(i64::from(PHYSICAL_VERSION)),
+    ];
     for (rows, written) in source.into_iter().zip(emitted).skip(1) {
         let written = i64::try_from(written).unwrap_or(i64::MAX);
         summary.extend([Cell::Int(rows), Cell::Int(written), Cell::Int(0)]);
     }
     summary.extend([Cell::Int(0), Cell::Int(0), Cell::Blob(&digest)]);
     let (key, value) = (cells::key(table::SUMMARY, &[]), cells::value(&summary));
-    let insert = "INSERT INTO records VALUES(?1,?2,?3)";
-    conn.execute(insert, params![IMPORT_NS.as_slice(), key, value])
+    conn.execute(INSERT_RECORD, params![IMPORT_NS.as_slice(), key, value])
         .map_err(store)?;
     step(hooks, "poison")?;
     for name in schema_tables(&reference()?)? {
@@ -457,7 +459,7 @@ fn transact(
     })?;
     step(hooks, "record")?;
     let mut meta = vec![("physical_format", PHYSICAL_VERSION.to_le_bytes().to_vec())];
-    for key in ["dataset", "atomic_domain", "clock_authority"] {
+    for key in IDENTITY_KEYS {
         meta.push((key, (env.mint)()?.to_vec()));
     }
     for (key, value) in meta {
@@ -596,8 +598,7 @@ fn write(
     chain: &mut Chain<'_>,
 ) -> Result<([u64; TAGS], [u8; 32]), String> {
     let (mut emitted, mut digest) = ([0u64; TAGS], [0u8; 32]);
-    let insert = "INSERT INTO records VALUES(?1,?2,?3)";
-    let mut insert = c.prepare(insert).map_err(store)?;
+    let mut insert = c.prepare(INSERT_RECORD).map_err(store)?;
     convert(c, legacy, skip, &mut |tag, key, value| {
         insert
             .execute(params![IMPORT_NS.as_slice(), key, value])
@@ -615,6 +616,14 @@ fn write(
 /// The tags SUMMARY counts, 0 (SUMMARY itself) through [`table::LAST`].
 const TAGS: usize = table::LAST as usize + 1;
 
+/// Borrow one projected BLOB while retaining rusqlite's typed-column error on corrupt input.
+fn blob<'a>(row: &'a rusqlite::Row<'_>, index: usize, name: &str) -> rusqlite::Result<&'a [u8]> {
+    let value = row.get_ref(index)?;
+    value
+        .as_blob()
+        .map_err(|_| rusqlite::Error::InvalidColumnType(index, name.into(), value.data_type()))
+}
+
 /// Verify both ways (§A5): every R0 row the source holds is in IMPORT byte for byte; IMPORT holds exactly as many
 /// rows as were written, per tag, and as many legacy rows of each table as that table holds. Answers `source_rows`
 /// per tag (the legacy tag: the rows of every legacy table).
@@ -622,13 +631,16 @@ fn verify(c: &Connection, legacy: &[Legacy], emitted: &[u64; TAGS]) -> Result<[i
     let lookup = "SELECT value FROM records WHERE namespace=?1 AND key=?2";
     let mut lookup = c.prepare(lookup).map_err(store)?;
     convert(c, legacy, &|_, _| false, &mut |tag, key, value| {
-        let stored: Option<Vec<u8>> = lookup
-            .query_row(params![IMPORT_NS.as_slice(), key], |r| r.get(0))
+        let matches = lookup
+            .query_row(params![IMPORT_NS.as_slice(), key], |r| {
+                Ok(blob(r, 0, "value")? == value)
+            })
             .optional()
             .map_err(store)?;
-        match stored.as_deref() == Some(value) {
-            true => Ok(()),
-            false => Err(verify_text(tag, "a 1.5.5 row is missing or differs")),
+        if matches == Some(true) {
+            Ok(())
+        } else {
+            Err(verify_text(tag, "a 1.5.5 row is missing or differs"))
         }
     })?;
     let (mut rows, mut heads) = ([0u64; TAGS], 0usize);
@@ -637,16 +649,16 @@ fn verify(c: &Connection, legacy: &[Legacy], emitted: &[u64; TAGS]) -> Result<[i
     let mut scan = c.prepare(scan).map_err(store)?;
     let mut all = scan.query([IMPORT_NS.as_slice()]).map_err(store)?;
     while let Some(row) = all.next().map_err(store)? {
-        let (key, value): (Vec<u8>, Vec<u8>) =
-            (row.get(0).map_err(store)?, row.get(1).map_err(store)?);
-        let tag = cells::tag_of(&key).unwrap_or(0);
+        let key = blob(row, 0, "key").map_err(store)?;
+        let value = blob(row, 1, "value").map_err(store)?;
+        let tag = cells::tag_of(key).unwrap_or(0);
         if tag == table::HEAD {
             // Each head was read back byte for byte above; here only their number.
             heads += 1;
             continue;
         }
         let written = ROWS.iter().any(|r| r.0 == tag) || tag == table::ROW;
-        let decoded = cells::decode(&value).ok().filter(|_| written);
+        let decoded = cells::decode(value).ok().filter(|_| written);
         let decoded = decoded.ok_or_else(|| verify_text(tag, "an IMPORT row is not an R0 row"))?;
         rows[usize::from(tag)] += 1;
         if tag == table::ROW {

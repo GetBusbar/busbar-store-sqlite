@@ -28,6 +28,9 @@ CREATE TABLE slots(writer BLOB, slot INTEGER, seq INTEGER, fp BLOB, verdict INTE
 /// The 1.5.5 `store_revision` table, as released: the barrier is this table with triggers that abort every write.
 const REVISION_BARRIER: &str = include_str!("../tests/fixtures/store_revision.sql");
 
+pub(crate) const IDENTITY_KEYS: [&str; 3] = ["dataset", "atomic_domain", "clock_authority"];
+const BARRIER_VERBS: [&str; 3] = ["INSERT", "UPDATE", "DELETE"];
+
 const CATALOGUE_BYTES: usize = 1024 * 1024;
 
 /// Why a file cannot be classified.
@@ -87,18 +90,18 @@ fn catalogue(c: &Connection) -> Result<Vec<Object>, Error> {
     Ok(out)
 }
 
-fn quote(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn guard_sql(table: &str, verb: &str) -> String {
     format!(
         "CREATE TRIGGER {} BEFORE {verb} ON {} BEGIN SELECT RAISE(ABORT,'Busbar legacy source is frozen'); END",
-        quote(&format!(
+        quoted(&format!(
             "__busbar_freeze_{}_{table}",
             verb.to_ascii_lowercase()
         )),
-        quote(table)
+        quoted(table)
     )
 }
 
@@ -124,7 +127,7 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
         .map(|s| s.trim().to_owned())
         .collect::<Vec<_>>();
     statements.push(REVISION_BARRIER.trim().to_owned());
-    for verb in ["INSERT", "UPDATE", "DELETE"] {
+    for verb in BARRIER_VERBS {
         statements.push(guard_sql("store_revision", verb));
     }
     if catalog.len() != statements.len()
@@ -138,8 +141,8 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
     if count != 5 {
         return Ok(false);
     }
-    for key in ["dataset", "atomic_domain", "clock_authority"] {
-        let value: Vec<u8> = c
+    for key in IDENTITY_KEYS {
+        let value: [u8; 16] = c
             .query_row(
                 "SELECT value FROM meta WHERE key=?1 AND typeof(value)='blob' AND length(value)=16",
                 [key],
@@ -150,7 +153,7 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
             return Err(Error::Corrupt);
         }
     }
-    let format: Vec<u8> = c
+    let format: [u8; 4] = c
         .query_row(
             "SELECT value FROM meta WHERE key='physical_format' AND typeof(value)='blob' AND length(value)=4",
             [],
@@ -186,7 +189,7 @@ pub(crate) fn install_empty_origin(c: &Connection) -> Result<(), Error> {
         };
     }
     sql(c.execute_batch(REVISION_BARRIER))?;
-    for verb in ["INSERT", "UPDATE", "DELETE"] {
+    for verb in BARRIER_VERBS {
         sql(c.execute_batch(&guard_sql("store_revision", verb)))?;
     }
     sql(c.execute("INSERT INTO meta VALUES('empty_origin',?1)", [&[1u8][..]]))?;
@@ -219,15 +222,17 @@ pub(crate) fn configured_path(input: &Path) -> Result<PathBuf, Error> {
         if !matches!(mode, None | Some("rw" | "rwc")) {
             return Err(Error::Unsupported);
         }
-        let name = if let Some(tail) = name.strip_prefix("//localhost/") {
-            format!("/{tail}")
+        let name = if let Some(path) = name
+            .strip_prefix("//localhost")
+            .filter(|p| p.starts_with('/'))
+        {
+            path
+        } else if name.starts_with("//") && !name.starts_with("///") {
+            return Err(Error::Unsupported);
         } else {
-            if name.starts_with("//") && !name.starts_with("///") {
-                return Err(Error::Unsupported);
-            }
-            name.to_owned()
+            name
         };
-        let mut decoded = Vec::new();
+        let mut decoded = Vec::with_capacity(name.len());
         let source = name.as_bytes();
         let mut at = 0;
         while at < source.len() {

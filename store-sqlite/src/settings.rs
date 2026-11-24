@@ -11,100 +11,12 @@ pub struct Settings {
     /// The database file (or an in-memory spelling).
     pub db_path: String,
     /// SQLite's busy timeout, in ms; never negative, at most [`MAX_BUSY_MS`].
-    pub busy_timeout_ms: i64,
+    pub busy_timeout_ms: u64,
 }
 
-/// Every top-level setting the parser accepts; any other key is refused, naming these.
-const ACCEPTED: [&str; 2] = ["db_path", "busy_timeout_ms"];
-
-impl Settings {
-    /// Parse the section's JSON without opening a database.
-    ///
-    /// # Errors
-    /// The refusal text for invalid settings.
-    pub fn parse(cfg: &str) -> Result<Self, String> {
-        const BAD: &str = "invalid sqlite plugin config";
-        let v: serde_json::Value = if cfg.trim().is_empty() {
-            serde_json::Value::Object(Default::default())
-        } else {
-            serde_json::from_str(cfg).map_err(|e| format!("{BAD}: {e}"))?
-        };
-        let v = match v {
-            serde_json::Value::Null => serde_json::Value::Object(Default::default()),
-            serde_json::Value::Object(_) => v,
-            other => {
-                return Err(format!(
-                    "{BAD}: expected a JSON object, got {}",
-                    json_type(&other)
-                ));
-            }
-        };
-
-        if let Some(unknown) = v
-            .as_object()
-            .into_iter()
-            .flat_map(|o| o.keys())
-            .find(|k| !ACCEPTED.contains(&k.as_str()))
-        {
-            return Err(format!(
-                "{BAD}: unknown setting `{unknown}` (accepted: {})",
-                ACCEPTED.join(", ")
-            ));
-        }
-        let path = match v.get("db_path") {
-            None | Some(serde_json::Value::Null) => "busbar-governance.db".to_owned(),
-            Some(serde_json::Value::String(s)) if s.trim().is_empty() => {
-                return Err(format!(
-                    "{BAD}: `db_path` must not be empty or blank (omit it for the default \
-                     `busbar-governance.db`, or name a file, or `:memory:`)"
-                ));
-            }
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(other) => {
-                return Err(format!(
-                    "{BAD}: `db_path` must be a string, got {}",
-                    json_type(other)
-                ));
-            }
-        };
-        let busy_timeout_ms = match v.get("busy_timeout_ms") {
-            None | Some(serde_json::Value::Null) => 5000,
-            Some(serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => {
-                let ms = n
-                    .as_i64()
-                    .ok_or_else(|| format!("{BAD}: `busy_timeout_ms` out of range, got {n}"))?;
-
-                if ms < 0 {
-                    return Err(format!(
-                        "{BAD}: `busy_timeout_ms` must not be negative, got {ms}"
-                    ));
-                }
-                if u64::try_from(ms).unwrap_or(0) > MAX_BUSY_MS {
-                    return Err(format!(
-                        "{BAD}: `busy_timeout_ms` must be at most {MAX_BUSY_MS}, got {ms}"
-                    ));
-                }
-                ms
-            }
-            Some(serde_json::Value::Number(_)) => {
-                return Err(format!(
-                    "{BAD}: `busy_timeout_ms` must be a whole number of milliseconds, got a \
-                     fractional or exponent number"
-                ));
-            }
-            Some(other) => {
-                return Err(format!(
-                    "{BAD}: `busy_timeout_ms` must be an integer, got {}",
-                    json_type(other)
-                ));
-            }
-        };
-        Ok(Self {
-            db_path: path,
-            busy_timeout_ms,
-        })
-    }
-}
+const DEFAULT_DB_PATH: &str = "busbar-governance.db";
+const DEFAULT_BUSY_MS: u64 = 5000;
+const BAD_CONFIG: &str = "invalid sqlite plugin config";
 
 /// The JSON type a refusal names in place of the value.
 fn json_type(v: &serde_json::Value) -> &'static str {
@@ -157,42 +69,32 @@ fn whole(token: &serde_json::value::RawValue, value: &serde_json::Value) -> Opti
 /// # Errors
 /// REFUSED R_CONFIG: malformed JSON, a bag that is not an object, or a kept setting that is not valid.
 pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
-    let defaults = |text: &str| -> Result<Settled, Fail> {
-        Ok(Settled {
-            settings: Settings::parse(text).map_err(config)?,
-            budget: usize::MAX,
-            canonical: None,
-            lines: Vec::new(),
-        })
-    };
-    if bytes.trim_ascii().is_empty() {
-        return defaults("{}");
-    }
     // Each value is kept as its token so `whole` sees the sign as written; keys sort and a repeated key keeps its
     // last value, as a JSON object map does.
     let bag: Option<BTreeMap<String, &serde_json::value::RawValue>> =
-        match serde_json::from_slice(bytes) {
-            Ok(bag) => bag,
-            // Not an object (or not JSON): name what it is. Reached only on a refusal.
-            Err(e) => {
-                return Err(config(
-                    match serde_json::from_slice::<serde_json::Value>(bytes) {
-                        Ok(other) if !other.is_object() => format!(
-                            "invalid sqlite plugin config: expected a JSON object, got {}",
-                            json_type(&other)
-                        ),
-                        _ => format!("invalid sqlite plugin config: {e}"),
-                    },
-                ))
+        if bytes.trim_ascii().is_empty() {
+            None
+        } else {
+            match serde_json::from_slice(bytes) {
+                Ok(bag) => bag,
+                // Not an object (or not JSON): name what it is. Reached only on a refusal.
+                Err(e) => {
+                    return Err(config(
+                        match serde_json::from_slice::<serde_json::Value>(bytes) {
+                            Ok(other) if !other.is_object() => format!(
+                                "{BAD_CONFIG}: expected a JSON object, got {}",
+                                json_type(&other)
+                            ),
+                            _ => format!("{BAD_CONFIG}: {e}"),
+                        },
+                    ))
+                }
             }
         };
-    let Some(bag) = bag else {
-        return defaults("{}");
-    };
     let (mut kept, mut lines) = (serde_json::Map::new(), Vec::new());
-    for (key, token) in bag {
-        let value: serde_json::Value = serde_json::from_str(token.get())
-            .map_err(|e| config(format!("invalid sqlite plugin config: {e}")))?;
+    for (key, token) in bag.unwrap_or_default() {
+        let value: serde_json::Value =
+            serde_json::from_str(token.get()).map_err(|e| config(format!("{BAD_CONFIG}: {e}")))?;
         let (keep, line) = match (key.as_str(), whole(token, &value)) {
             ("db_path", _) => (Some(value), None),
             ("input_budget_bytes", _) => (Some(value), None),
@@ -222,19 +124,36 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             .filter(|n| *n > 0)
             .ok_or_else(|| config("input_budget_bytes must be a positive integer".into()))?,
     };
-    let mut own = kept.clone();
-    own.remove("input_budget_bytes");
-    let settings = Settings::parse(&serde_json::Value::Object(own).to_string()).map_err(config)?;
     let canonical = if lines.is_empty() {
         None
     } else {
-        Some(
-            serde_json::to_vec(&serde_json::Value::Object(kept))
-                .map_err(|e| config(format!("invalid sqlite plugin config: {e}")))?,
-        )
+        Some(serde_json::to_vec(&kept).map_err(|e| config(format!("{BAD_CONFIG}: {e}")))?)
     };
+    let db_path = match kept.remove("db_path") {
+        None | Some(serde_json::Value::Null) => DEFAULT_DB_PATH.to_owned(),
+        Some(serde_json::Value::String(path)) if path.trim().is_empty() => {
+            return Err(config(format!(
+                "{BAD_CONFIG}: `db_path` must not be empty or blank (omit it for the default \
+                `{DEFAULT_DB_PATH}`, or name a file, or `:memory:`)"
+            )));
+        }
+        Some(serde_json::Value::String(path)) => path,
+        Some(other) => {
+            return Err(config(format!(
+                "{BAD_CONFIG}: `db_path` must be a string, got {}",
+                json_type(&other)
+            )))
+        }
+    };
+    let busy_timeout_ms = kept
+        .get("busy_timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(DEFAULT_BUSY_MS);
     Ok(Settled {
-        settings,
+        settings: Settings {
+            db_path,
+            busy_timeout_ms,
+        },
         budget,
         canonical,
         lines,
