@@ -391,6 +391,34 @@ fn a_first_commit_applies_and_a_replay_answers_the_recorded_verdict_at_its_origi
     assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
 }
 
+/// The slot judgement runs before fences, the guard and predicates: a retried candidate whose own write has made
+/// its predicate false, or whose fence has since moved, still answers its recorded verdict, and an earlier
+/// sequence is STALE whatever its conditions would say now.
+#[test]
+fn a_replay_answers_its_record_even_when_its_conditions_no_longer_hold() {
+    let e = engine();
+    let mut c = candidate(1, 3, vec![put(b"k", b"v")]);
+    c.predicates = vec![absent(b"k")];
+    c.fences = vec![absent(b"fence")];
+    let applied = commit(&e, &c);
+    assert_eq!(applied.code, wire::COMMIT_APPLIED);
+    // Another writer moves the fence; `k` now exists, so `absent(k)` would fail a fresh evaluation.
+    let mut other = candidate(2, 1, vec![put(b"fence", b"moved")]);
+    other.writer = [3; 16];
+    assert_eq!(code(&e, &other), wire::COMMIT_APPLIED);
+    let replay = commit(&e, &c);
+    assert_eq!(
+        (replay.code, replay.observed_at),
+        (wire::COMMIT_APPLIED, applied.observed_at),
+        "replayed, not re-evaluated"
+    );
+    let mut earlier = candidate(3, 2, vec![put(b"k", b"w")]);
+    earlier.predicates = vec![absent(b"k")];
+    earlier.fences = vec![absent(b"fence")];
+    assert_eq!(code(&e, &earlier), wire::COMMIT_STALE);
+    assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+}
+
 #[test]
 fn an_equal_sequence_with_other_bytes_is_an_op_id_conflict_and_an_earlier_one_is_stale() {
     let e = engine();
@@ -731,12 +759,15 @@ fn the_sdk_decode_refuses_the_g2_shapes_before_the_engine_writes_anything() {
     ];
     for (i, m) in shapes.into_iter().enumerate() {
         let c = candidate(i as u8 + 1, 1, vec![m]);
-        assert!(try_commit(&e, &c).is_err(), "shape {i}");
+        assert!(
+            is_invalid(&try_commit(&e, &c).err().expect("refused")),
+            "shape {i}"
+        );
     }
     for key in [vec![], vec![1; 15], vec![1; 17], vec![1; 32]] {
         let mut c = candidate(20, 1, vec![put(b"k", b"v")]);
         c.predicates = vec![(wire::GENERATION_NS, key, None)];
-        assert!(try_commit(&e, &c).is_err());
+        assert!(is_invalid(&try_commit(&e, &c).err().expect("refused")));
     }
     assert_eq!(get(&e, b"k"), None);
 }
@@ -873,8 +904,8 @@ fn a_time_guard_with_unknown_flags_is_refused_by_read_and_commit() {
     let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
     c.guard = bad();
     assert!(
-        try_commit(&e, &c).is_err(),
-        "a malformed guard never applies"
+        is_invalid(&try_commit(&e, &c).err().expect("refused")),
+        "a malformed guard is refused, never applied"
     );
     let mut w = Reply::new();
     w.put_pod(
@@ -885,7 +916,10 @@ fn a_time_guard_with_unknown_flags_is_refused_by_read_and_commit() {
         },
     )
     .unwrap();
-    assert!(e.read(w.as_bytes(), &mut Reply::new()).is_err());
+    assert!(is_invalid(
+        &e.read(w.as_bytes(), &mut Reply::new())
+            .expect_err("refused")
+    ));
     assert_eq!(get(&e, b"k"), None, "nothing was written");
 }
 

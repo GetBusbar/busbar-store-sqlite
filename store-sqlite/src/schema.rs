@@ -285,6 +285,10 @@ pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
     } else {
         input.to_owned()
     };
+    // `file:` with no name names no file on any host (open could only refuse it).
+    if path.as_os_str().is_empty() {
+        return Err(Error::Unsupported);
+    }
     Ok((Location { path, create }, false))
 }
 

@@ -133,6 +133,18 @@ fn corrupt() -> Fail {
     Fail::failed_because(failed::F_INTERNAL, "sqlite store state is inconsistent")
 }
 
+/// A catalogue or meta read that failed while a file is classified or initialised: contention is F_BUSY, anything
+/// else the backend being unavailable. It is never evidence about what the file holds.
+fn unread(e: schema::Error) -> Fail {
+    match e {
+        schema::Error::Busy => Fail::failed(failed::F_BUSY),
+        _ => Fail::failed_because(
+            failed::F_UNAVAILABLE,
+            "the SQLite catalogue or meta rows could not be read or written",
+        ),
+    }
+}
+
 /// The next record, skipping the generic `METRIC` records any request may carry.
 fn next<'a>(recs: &mut Records<'a>) -> Result<Option<Rec<'a>>, Fail> {
     loop {
@@ -406,7 +418,7 @@ impl Engine {
             )
             .map_err(db)?;
         let ids = if present == 0 {
-            if !schema::uninitialized(&tx).map_err(|_| Fail::failed(failed::F_UNAVAILABLE))? {
+            if !schema::uninitialized(&tx).map_err(unread)? {
                 return Err(unknown("UNKNOWN: this SQLite file holds no busbar store this build knows; nothing was written"));
             }
             let mut ids = [[0; 16]; 3];
@@ -423,18 +435,14 @@ impl Engine {
                 tx.execute("INSERT INTO meta VALUES(?1,?2)", params![key, v])
                     .map_err(db)?;
             }
-            schema::install_empty_origin(&tx).map_err(|_| Fail::failed(failed::F_UNAVAILABLE))?;
+            schema::install_empty_origin(&tx).map_err(unread)?;
             ids
         } else {
             const FOREIGN: &str =
                 "UNKNOWN: not a canonical SQLite dataset of this build; nothing was written";
             // A read that failed is a failure of this file, not evidence that it is foreign.
             let current = schema::current_schema(&tx).map_err(|e| match e {
-                schema::Error::Busy => Fail::failed(failed::F_BUSY),
-                schema::Error::Unavailable => Fail::failed_because(
-                    failed::F_UNAVAILABLE,
-                    "the SQLite catalogue or meta rows could not be read",
-                ),
+                schema::Error::Busy | schema::Error::Unavailable => unread(e),
                 _ => unknown(FOREIGN),
             })?;
             if !current {
@@ -444,7 +452,11 @@ impl Engine {
             for (id, key) in ids.iter_mut().zip(schema::IDENTITY_KEYS) {
                 *id = tx
                     .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-                    .map_err(|_| corrupt())?;
+                    // SQLite's own failure is FAILED with its reason; a missing or mistyped row is inconsistent state.
+                    .map_err(|e| match e.sqlite_error_code() {
+                        Some(_) => db(e),
+                        None => corrupt(),
+                    })?;
                 if *id == [0; 16] {
                     return Err(corrupt());
                 }
@@ -510,9 +522,12 @@ impl Engine {
     }
 
     fn guard(&self) -> Result<MutexGuard<'_, Connection>, Fail> {
-        self.connection
-            .lock()
-            .map_err(|_| Fail::failed(failed::F_UNAVAILABLE))
+        self.connection.lock().map_err(|_| {
+            Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the SQLite connection is unusable after a panic in an earlier entry",
+            )
+        })
     }
 
     pub(crate) fn admit(&self, request: &[u8]) -> Result<(), Fail> {
@@ -539,7 +554,12 @@ impl Engine {
             .prepare_cached(OBSERVE)
             .and_then(|mut s| s.query_row([], |r| r.get(0)))
             .map_err(db)?;
-        u64::try_from(now).map_err(|_| corrupt())
+        u64::try_from(now).map_err(|_| {
+            Fail::failed_because(
+                failed::F_INTERNAL,
+                "the store clock (the host clock) reads before 1970",
+            )
+        })
     }
 
     /// `clock`: the authoritative UTC for the dataset, as one CLOCK record.
