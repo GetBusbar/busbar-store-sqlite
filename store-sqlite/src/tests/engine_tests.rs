@@ -19,6 +19,9 @@ const NS: [u8; 16] = [9; 16];
 const OTHER: [u8; 16] = [8; 16];
 const WRITER: [u8; 16] = [2; 16];
 
+#[path = "scan_reply_limit_tests.rs"]
+mod scan_reply_limit_tests;
+
 #[path = "capacity_tests.rs"]
 mod capacity_tests;
 
@@ -1181,11 +1184,10 @@ fn warm_operations_compile_no_statements() {
     );
 }
 
-// The scan used to filter with `substr(key,1,len(prefix))=prefix AND (after IS NULL OR key>after)`. It now seeks
-// `key>=prefix` and stops at the first key outside the prefix. Pin every page shape against the former SQL over
-// boundary keys (empty, 0x00/0xFF runs, prefix itself, neighbours).
+// Compare every page shape with the byte-prefix model over empty keys, 0x00/0xFF runs,
+// the prefix itself and its neighbours. Empty BLOB keys belong to the empty prefix.
 #[test]
-fn scan_seek_matches_the_former_substr_filter() {
+fn scan_seek_matches_the_prefix_model() {
     let e = engine();
     let keys: Vec<&[u8]> = vec![
         b"",
@@ -1231,18 +1233,12 @@ fn scan_seek_matches_the_former_substr_filter() {
         )
         .unwrap();
     }
-    let former = |prefix: &[u8], after: Option<&[u8]>| -> Vec<(Vec<u8>, Vec<u8>)> {
-        let c = e.connection();
-        let mut st = c
-            .prepare("SELECT key,value FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND (?4 IS NULL OR key>?4) ORDER BY key")
-            .unwrap();
-        st.query_map(
-            rusqlite::params![NS.as_slice(), prefix.len() as i64, prefix, after],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+    let expected = |prefix: &[u8], after: Option<&[u8]>| -> Vec<(Vec<u8>, Vec<u8>)> {
+        keys.iter()
+            .enumerate()
+            .filter(|(_, key)| key.starts_with(prefix) && after.is_none_or(|after| **key > after))
+            .map(|(i, key)| (key.to_vec(), vec![i as u8; 3]))
+            .collect()
     };
     let mut prefixes: Vec<&[u8]> = keys.clone();
     prefixes.extend([b"\0\x01".as_slice(), b"abz", b"\xff\xff\xff\xff", b"z"]);
@@ -1250,7 +1246,7 @@ fn scan_seek_matches_the_former_substr_filter() {
     afters.extend(prefixes.iter().map(|k| Some(*k)));
     for prefix in &prefixes {
         for after in &afters {
-            let want = former(prefix, *after);
+            let want = expected(prefix, *after);
             for max_rows in 1..=want.len() + 1 {
                 let flags = wire::SCAN_FLAG_ALLOW_CHANGE
                     | if after.is_some() {
@@ -1302,10 +1298,10 @@ fn scan_seek_matches_the_former_substr_filter() {
     }
 }
 
-// Range deletes add the bounds `[prefix, successor)` to the former `substr`/`length` filter. Pin the deleted set
-// against the former statement over boundary prefixes and lengths.
+// Compare bounded range deletion with the byte-prefix and exact-length model,
+// including the empty key and prefixes longer than the stack successor buffer.
 #[test]
-fn bounded_range_delete_matches_the_former_filter() {
+fn bounded_range_delete_matches_the_prefix_model() {
     let e = engine();
     let keys: Vec<Vec<u8>> = [
         &b""[..],
@@ -1359,15 +1355,15 @@ fn bounded_range_delete_matches_the_former_filter() {
     };
     for prefix in &prefixes {
         for length in 0..72i64 {
-            let tx = c.transaction().unwrap();
-            let n = tx
-                .execute(
-                    "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4",
-                    rusqlite::params![NS.as_slice(), prefix.len() as i64, prefix, length],
-                )
-                .unwrap();
-            let want = remaining(&tx);
-            tx.rollback().unwrap();
+            let before = remaining(&c);
+            let want: Vec<_> = before
+                .iter()
+                .filter(|(ns, key)| {
+                    ns.as_slice() != NS || !key.starts_with(prefix) || key.len() as i64 != length
+                })
+                .cloned()
+                .collect();
+            let n = before.len() - want.len();
             let tx = c.transaction().unwrap();
             assert_eq!(
                 crate::engine::delete_range(&tx, NS, prefix, length).unwrap(),
@@ -1377,4 +1373,89 @@ fn bounded_range_delete_matches_the_former_filter() {
             tx.rollback().unwrap();
         }
     }
+}
+
+#[test]
+fn empty_key_survives_commit_lookup_and_scan_until_range_removal() {
+    let e = engine();
+    assert_eq!(
+        code(
+            &e,
+            &candidate(1, 1, vec![put(b"", b"empty"), put(b"a", b"other")])
+        ),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(get(&e, b""), Some(b"empty".to_vec()));
+    assert_eq!(
+        scan(&e, b"", None, 10).rows,
+        vec![
+            (vec![], b"empty".to_vec()),
+            (b"a".to_vec(), b"other".to_vec())
+        ]
+    );
+    assert_eq!(
+        code(&e, &candidate(2, 2, vec![Mutation::Range(NS, vec![], 0)])),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(get(&e, b""), None);
+    assert_eq!(get(&e, b"a"), Some(b"other".to_vec()));
+}
+
+#[test]
+fn long_range_prefix_keeps_a_precise_upper_bound() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    for leading in [b'a', 0xff] {
+        let e = engine();
+        let c = e.connection();
+        let prefix = [vec![leading; 70], vec![0x10]].concat();
+        for suffix in 0..2000u32 {
+            let key = [vec![leading; 70], vec![0x20], suffix.to_be_bytes().to_vec()].concat();
+            c.execute(
+                "INSERT INTO records VALUES(?1,?2,?3)",
+                rusqlite::params![NS.as_slice(), key, b"v".as_slice()],
+            )
+            .unwrap();
+        }
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&steps);
+        c.progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        );
+        assert_eq!(crate::engine::delete_range(&c, NS, &prefix, 75).unwrap(), 0);
+        c.progress_handler(0, None::<fn() -> bool>);
+        assert!(
+            steps.load(Ordering::Relaxed) < 200,
+            "range visited unrelated keys"
+        );
+    }
+}
+
+#[test]
+fn file_uri_rw_never_creates_and_rwc_uses_the_decoded_path() {
+    let fixture = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
+    let path = fixture.with_file_name("new store.db");
+    let uri = format!(
+        "file:{}?mode=rw",
+        path.to_str().unwrap().replace(' ', "%20")
+    );
+    let mut settings = settle(br#"{"db_path":":memory:"}"#).unwrap().settings;
+    settings.db_path = uri.clone();
+    assert!(Engine::open(&settings, usize::MAX, &mut identities()).is_err());
+    assert!(!path.exists());
+    settings.db_path = format!("{uri}c");
+    let first = Engine::open(&settings, usize::MAX, &mut identities()).unwrap();
+    assert!(path.exists());
+    drop(first);
+    settings.db_path = uri;
+    let existing = Engine::open(&settings, usize::MAX, &mut identities()).unwrap();
+    drop(existing);
+    settings.db_path = path.to_str().unwrap().to_owned();
+    assert!(Engine::open(&settings, usize::MAX, &mut identities()).is_ok());
 }
