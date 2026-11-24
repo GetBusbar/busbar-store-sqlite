@@ -5,8 +5,8 @@
 //! (`kind: store`, alias `sqlite`). Build it, pack it, drop it into the engine's plugins folder, and set
 //! `store: { module: sqlite, settings: {...} }`.
 //!
-//! The logic crate is re-exported whole, and its header (`busbar_store_sqlite::PLUGIN`) is exported as this image's
-//! ONE symbol, `busbar_plugin` (`export!`). The logic crate forbids `unsafe` and exports nothing, so a build that
+//! The logic crate's store type and header (`busbar_store_sqlite::{SqliteStore, PLUGIN}`) are re-exported, and the
+//! header is exported as this image's ONE symbol, `busbar_plugin` (`export!`). The logic crate forbids `unsafe` and exports nothing, so a build that
 //! links it carries no symbol.
 //!
 //! This crate forbids `unsafe`: `export!`'s `#[unsafe(no_mangle)]` (UNSAFE-MIN r3.1 §4.2) is expanded from the

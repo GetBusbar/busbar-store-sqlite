@@ -76,6 +76,9 @@ fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
         }
         assert_eq!(settled.lines.len(), lines, "{token}: {:?}", settled.lines);
         assert!(settled.lines.iter().all(|l| l.contains("busy_timeout_ms")));
+        // The timeout open applies is the kept value (or the default when the value is dropped), not only the text.
+        let applied = kept.map_or(5000, |n| n.parse::<u64>().expect("a whole number"));
+        assert_eq!(settled.settings.busy_timeout_ms, applied, "{token}");
     }
 }
 
@@ -211,5 +214,47 @@ fn check_declares_no_endpoint_and_the_store_has_no_transport_rule() {
             !door.contains(word),
             "the store has no transport rule: {word}"
         );
+    }
+}
+
+/// `input_budget_bytes` bounds the work one commit does: the door admits the candidate before the host hashes it.
+/// The host's digest cannot be observed without a host, so this reads the one source that orders the two.
+#[test]
+fn commit_admits_the_input_budget_before_the_host_hashes_the_candidate() {
+    let door = include_str!("../door.rs");
+    let admit = door
+        .find("self.engine.admit(bytes)?;")
+        .expect("the door admits a commit candidate");
+    let digest = door
+        .find("h.digest(Hash::Sha256, bytes)")
+        .expect("the door hashes a commit candidate");
+    assert!(
+        admit < digest,
+        "an over-budget candidate is refused before it is hashed"
+    );
+}
+
+/// `settle` reads `input_budget_bytes` with `as_u64`, so the schema states the unsigned integer-token profile: a
+/// mathematically integral `1e3` or `1024.0` is refused by both, never accepted by the schema and refused at open.
+#[test]
+fn input_budget_bytes_declares_the_unsigned_integer_token_that_settle_reads() {
+    let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).expect("schema JSON");
+    assert_eq!(
+        schema["x-busbar-settings-profile"], "integer-token-v1",
+        "the profile the annotation needs"
+    );
+    assert_eq!(
+        schema["properties"]["input_budget_bytes"]["x-busbar-integer-token"], "unsigned",
+        "input_budget_bytes is read as an unsigned integer token"
+    );
+    assert!(
+        schema["properties"]["busy_timeout_ms"]["x-busbar-integer-token"].is_string(),
+        "busy_timeout_ms keeps its integer-token annotation: a 5.0 or 5e3 the plain schema accepts is dropped at open"
+    );
+    for bag in [
+        &br#"{"input_budget_bytes":1e3}"#[..],
+        br#"{"input_budget_bytes":1024.0}"#,
+    ] {
+        assert!(settle(bag).is_err(), "{}", String::from_utf8_lossy(bag));
     }
 }

@@ -157,6 +157,9 @@ impl Store for SqliteStore {
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
         let mut reply = Reply::new();
         cand.with(|bytes| {
+            // input_budget_bytes bounds the work an entry does: an over-budget candidate is refused before the host
+            // hashes it (the engine admits again, for its own callers).
+            self.engine.admit(bytes)?;
             // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is
             // the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
             let digest = h.digest(Hash::Sha256, bytes)?;

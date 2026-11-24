@@ -75,6 +75,11 @@ fn run(c: &Connection, statement: &str) -> rusqlite::Result<()> {
 
 impl<'c> Tx<'c> {
     fn begin(c: &'c mut Connection, begin: &str) -> rusqlite::Result<Self> {
+        // Drop's ROLLBACK is best effort. If it failed, the connection is still inside the earlier transaction:
+        // end it now, or every later entry fails to BEGIN until the process restarts.
+        if !c.is_autocommit() {
+            run(c, "ROLLBACK")?;
+        }
         run(c, begin)?;
         Ok(Self(c))
     }
@@ -106,12 +111,14 @@ impl std::ops::Deref for Tx<'_> {
 }
 
 /// A SQLite error as FAILED: BUSY or LOCKED is contention (F_BUSY), anything else the backend being unavailable.
+/// SQLite's own text (it names a cause and at most a table or column, never a stored value) is the diagnostic.
 fn db(e: rusqlite::Error) -> Fail {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
-    match e.sqlite_error_code() {
-        Some(DatabaseBusy | DatabaseLocked) => Fail::failed(failed::F_BUSY),
-        _ => Fail::failed(failed::F_UNAVAILABLE),
-    }
+    let code = match e.sqlite_error_code() {
+        Some(DatabaseBusy | DatabaseLocked) => failed::F_BUSY,
+        _ => failed::F_UNAVAILABLE,
+    };
+    Fail::failed_because(code, format!("sqlite: {e}"))
 }
 
 fn invalid(text: &'static str) -> Fail {
@@ -372,7 +379,12 @@ impl Engine {
             {
                 Ok(file) => drop(file),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Err(Fail::failed(failed::F_UNAVAILABLE)),
+                Err(error) => {
+                    return Err(Fail::failed_because(
+                        failed::F_UNAVAILABLE,
+                        format!("the SQLite file could not be created: {error}"),
+                    ))
+                }
             }
         }
         let mut flags =
@@ -414,14 +426,19 @@ impl Engine {
             schema::install_empty_origin(&tx).map_err(|_| Fail::failed(failed::F_UNAVAILABLE))?;
             ids
         } else {
-            if !schema::current_schema(&tx).map_err(|_| {
-                unknown(
-                    "UNKNOWN: not a canonical SQLite dataset of this build; nothing was written",
-                )
-            })? {
-                return Err(unknown(
-                    "UNKNOWN: not a canonical SQLite dataset of this build; nothing was written",
-                ));
+            const FOREIGN: &str =
+                "UNKNOWN: not a canonical SQLite dataset of this build; nothing was written";
+            // A read that failed is a failure of this file, not evidence that it is foreign.
+            let current = schema::current_schema(&tx).map_err(|e| match e {
+                schema::Error::Busy => Fail::failed(failed::F_BUSY),
+                schema::Error::Unavailable => Fail::failed_because(
+                    failed::F_UNAVAILABLE,
+                    "the SQLite catalogue or meta rows could not be read",
+                ),
+                _ => unknown(FOREIGN),
+            })?;
+            if !current {
+                return Err(unknown(FOREIGN));
             }
             let mut ids = [[0; 16]; 3];
             for (id, key) in ids.iter_mut().zip(schema::IDENTITY_KEYS) {
@@ -498,7 +515,7 @@ impl Engine {
             .map_err(|_| Fail::failed(failed::F_UNAVAILABLE))
     }
 
-    fn admit(&self, request: &[u8]) -> Result<(), Fail> {
+    pub(crate) fn admit(&self, request: &[u8]) -> Result<(), Fail> {
         if request.len() > self.budget {
             return Err(invalid("request exceeds the configured input_budget_bytes"));
         }

@@ -29,7 +29,8 @@
     "input_budget_bytes": {
       "type": "integer",
       "minimum": 1,
-      "description": "Optional host input admission budget in bytes."
+      "description": "Optional host input admission budget in bytes.",
+      "x-busbar-integer-token": "unsigned"
     }
   },
   "x-busbar-settings-profile": "integer-token-v1"

@@ -911,6 +911,88 @@ fn a_request_over_the_input_budget_is_refused_before_it_is_decoded() {
     ));
 }
 
+#[test]
+fn a_read_or_scan_over_the_input_budget_is_refused_and_exactly_the_budget_answers() {
+    let mut read = Reply::new();
+    read.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: DATASET,
+            guard: unguarded(),
+        },
+    )
+    .unwrap();
+    read.put_pod_tail(
+        wire::tag::ADDRESS,
+        &wire::AddressRec { namespace: NS },
+        b"k",
+    )
+    .unwrap();
+    let mut scan = Reply::new();
+    scan.put_pod(
+        wire::tag::SCAN_HEAD,
+        &wire::ScanHead {
+            dataset: DATASET,
+            namespace: NS,
+            flags: 0,
+            max_rows: 1,
+            generation: 0,
+            max_bytes: u64::MAX,
+        },
+    )
+    .unwrap();
+    scan.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+    let (read, scan) = (read.as_bytes(), scan.as_bytes());
+    let exact = engine_with(read.len().max(scan.len()));
+    exact
+        .read(read, &mut Reply::new())
+        .expect("the read is within the budget");
+    exact
+        .scan(scan, &mut Reply::new())
+        .expect("the scan is within the budget");
+    let tight = engine_with(read.len().min(scan.len()) - 1);
+    assert!(is_invalid(
+        &tight
+            .read(read, &mut Reply::new())
+            .expect_err("over budget")
+    ));
+    assert!(is_invalid(
+        &tight
+            .scan(scan, &mut Reply::new())
+            .expect_err("over budget")
+    ));
+}
+
+/// Drop's ROLLBACK is best effort. A connection left inside a transaction (a failed ROLLBACK) is ended by the next
+/// entry instead of failing every later BEGIN until restart.
+#[test]
+fn an_entry_ends_a_transaction_a_failed_rollback_left_open() {
+    let e = engine();
+    e.connection()
+        .execute_batch("BEGIN")
+        .expect("an open transaction");
+    assert!(!e.connection().is_autocommit());
+    assert_eq!(get(&e, b"k"), None, "the read still answers");
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"k", b"v")])),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+}
+
+#[test]
+fn the_configured_busy_timeout_reaches_the_connection() {
+    let settings = settle(br#"{"db_path":":memory:","busy_timeout_ms":250}"#)
+        .expect("settings")
+        .settings;
+    let e = Engine::open(&settings, usize::MAX, &mut identities()).expect("opens");
+    let applied: i64 = e
+        .connection()
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .expect("the busy timeout");
+    assert_eq!(applied, 250);
+}
+
 // ---- the file: identity, restart, slot growth, SQL shapes ----
 
 /// A scratch file path under the system temp directory, removed with its sidecars when dropped.
@@ -1059,6 +1141,42 @@ fn a_file_that_is_not_this_builds_schema_is_refused_and_left_alone() {
     assert_eq!(fail.code(), refused::R_VERSION);
     assert!(fail.text().starts_with("UNKNOWN"));
     assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+}
+
+/// A native-shaped file whose meta row holds a value of the wrong type is foreign (R_VERSION UNKNOWN), never a
+/// read failure core would retry.
+#[test]
+fn a_native_file_with_a_mistyped_meta_value_is_refused_as_unknown() {
+    let scratch = Scratch::new("mistyped-meta");
+    drop(Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect("creates"));
+    {
+        let c = rusqlite::Connection::open(scratch.0.join("native.db")).unwrap();
+        c.execute("UPDATE meta SET value=1 WHERE key='empty_origin'", [])
+            .unwrap();
+    }
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .err()
+        .expect("refused");
+    assert_eq!(fail.code(), refused::R_VERSION, "{}", fail.text());
+    assert!(fail.text().starts_with("UNKNOWN"), "{}", fail.text());
+}
+
+/// A file that is not SQLite at all fails the open with SQLite's own reason, not a textless failure.
+#[test]
+fn a_file_that_is_not_sqlite_fails_with_sqlites_reason_and_is_left_alone() {
+    let scratch = Scratch::new("not-sqlite");
+    let path = scratch.0.join("native.db");
+    std::fs::write(&path, [b'x'; 4096]).unwrap();
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .err()
+        .expect("refused");
+    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_UNAVAILABLE);
+    assert!(fail.text().contains("not a database"), "{}", fail.text());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        [b'x'; 4096],
+        "nothing was written"
+    );
 }
 
 #[test]
