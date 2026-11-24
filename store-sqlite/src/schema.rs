@@ -198,10 +198,19 @@ pub(crate) fn install_empty_origin(c: &Connection) -> Result<(), Error> {
 
 /// The configured `db_path` as the file SQLite will open: the path itself, or the file a `file:` URI names, made
 /// absolute; `:memory:` and its URI spellings answer `:memory:`. Anything this build cannot name is `Unsupported`.
-pub(crate) fn configured_path(input: &Path) -> Result<PathBuf, Error> {
+pub(crate) struct Location {
+    pub(crate) path: PathBuf,
+    pub(crate) create: bool,
+}
+
+pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
+    let mut create = true;
     let text = input.to_str().ok_or(Error::Unsupported)?;
     if text == ":memory:" {
-        return Ok(input.to_owned());
+        return Ok(Location {
+            path: input.to_owned(),
+            create,
+        });
     }
     let path = if let Some(uri) = text.strip_prefix("file:") {
         let (name, query) = uri.split_once('?').unwrap_or((uri, ""));
@@ -217,11 +226,15 @@ pub(crate) fn configured_path(input: &Path) -> Result<PathBuf, Error> {
         if mode == Some("memory")
             || (name == ":memory:" && matches!(mode, None | Some("rw" | "rwc")))
         {
-            return Ok(PathBuf::from(":memory:"));
+            return Ok(Location {
+                path: PathBuf::from(":memory:"),
+                create: true,
+            });
         }
         if !matches!(mode, None | Some("rw" | "rwc")) {
             return Err(Error::Unsupported);
         }
+        create = mode != Some("rw");
         let name = if let Some(path) = name
             .strip_prefix("//localhost")
             .filter(|p| p.starts_with('/'))
@@ -264,16 +277,17 @@ pub(crate) fn configured_path(input: &Path) -> Result<PathBuf, Error> {
     } else {
         input.to_owned()
     };
-    if path.exists() {
-        path.canonicalize().map_err(|_| Error::Unavailable)
+    let path = if path.exists() {
+        path.canonicalize().map_err(|_| Error::Unavailable)?
     } else {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        Ok(parent
+        parent
             .canonicalize()
             .map_err(|_| Error::Unavailable)?
-            .join(path.file_name().ok_or(Error::Unsupported)?))
-    }
+            .join(path.file_name().ok_or(Error::Unsupported)?)
+    };
+    Ok(Location { path, create })
 }

@@ -13,14 +13,13 @@
 //! SQLite cannot represent may answer capacity only after acknowledged full rollback. Other errors are FAILED;
 //! in particular, a COMMIT error can be ambiguous and is never capacity or a persisted verdict.
 
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
 };
-use busbar_plugin_abi::records::{tag, Rec, RecErr, Records, Writer};
+use busbar_plugin_abi::records::{record_size, tag, Rec, RecErr, Records, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store as wire;
 use rusqlite::{params, Connection};
@@ -28,15 +27,18 @@ use rusqlite::{params, Connection};
 use crate::schema::{self, PHYSICAL_VERSION};
 use crate::settings::Settings;
 
+/// Maximum encoded reply, shared with the door admission limit.
+pub(crate) const OUT_MAX: usize = 16 << 20;
+
 /// A source of nonzero 16-byte identities (`h.random`).
 pub(crate) type Mint<'a> = &'a mut dyn FnMut() -> Result<[u8; 16], String>;
 
 const GET: &str = "SELECT value FROM records WHERE namespace=?1 AND key=?2";
 const PUT: &str = "INSERT INTO records VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value";
 const DELETE: &str = "DELETE FROM records WHERE namespace=?1 AND key=?2";
-// Range deletes keep the exact `substr`/`length` filter and add the bounds it implies for every key it can match
-// (a BLOB starting with the prefix lies in `[prefix, successor)`), so SQLite seeks the run instead of visiting the
-// whole namespace. Same rows deleted, by construction.
+// Nonempty prefixes keep the exact `substr`/`length` filter and add the implied BLOB
+// bounds `[prefix, successor)`, so SQLite seeks the run instead of visiting the namespace.
+// Empty prefixes use a length-only statement because substr(empty_blob,1,0) is NULL.
 const DELETE_RANGE_FROM: &str =
     "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4 AND key>=?3";
 const DELETE_RANGE_WITHIN: &str = "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4 AND key>=?3 AND key<?5";
@@ -48,7 +50,7 @@ pub(crate) const SCAN_FROM: &str =
     "SELECT key,value FROM records WHERE namespace=+?1 AND key>=?2 ORDER BY key";
 pub(crate) const SCAN_AFTER: &str =
     "SELECT key,value FROM records WHERE namespace=+?1 AND key>?2 ORDER BY key";
-const OBSERVE: &str = "SELECT unixepoch()";
+const OBSERVE: &str = "SELECT unixepoch() FROM meta WHERE key='dataset'";
 const SLOT_ROW: &str = "SELECT seq,fp,verdict,observed FROM slots WHERE writer=?1 AND slot=?2";
 const SLOT_RECORD: &str = "INSERT INTO slots VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(writer,slot) DO UPDATE SET seq=excluded.seq, fp=excluded.fp, verdict=excluded.verdict, observed=excluded.observed";
 const SLOTS_CLOSE: &str = "DELETE FROM slots WHERE writer=?1";
@@ -62,7 +64,7 @@ const IMMEDIATE: &str = "BEGIN IMMEDIATE";
 /// default of 16 would evict and re-parse.
 const STATEMENTS: usize = 32;
 
-/// The largest prefix `successor` bounds (a longer one scans from the prefix to the end of the namespace).
+/// Stack storage for the common prefix successor; longer bounds use a fallible allocation.
 const BOUND: usize = 64;
 
 struct Tx<'c>(&'c Connection);
@@ -164,25 +166,42 @@ fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
     Ok(lower && upper)
 }
 
-/// The least BLOB above every BLOB that starts with `prefix`, written into `out`; `None` when no such bound exists
-/// (empty or all-0xFF prefix) or it does not fit `out`.
-fn successor<'a>(prefix: &[u8], out: &'a mut [u8; BOUND]) -> Option<&'a [u8]> {
-    let end = prefix.iter().rposition(|b| *b != 0xFF)?;
-    let bound = out.get_mut(..=end)?;
-    bound.copy_from_slice(&prefix[..=end]);
-    bound[end] += 1;
-    Some(bound)
-}
-
 pub(crate) fn delete_range(
     c: &Connection,
     ns: [u8; 16],
     prefix: &[u8],
     length: i64,
 ) -> Result<usize, CandidateError> {
+    if prefix.is_empty() {
+        return candidate_statement(
+            c,
+            "DELETE FROM records WHERE namespace=?1 AND length(key)=?2",
+            &[&ns.as_slice(), &length],
+        )?
+        .raw_execute()
+        .map_err(|e| CandidateError::Other(db(e)));
+    }
     let mut upper = [0; BOUND];
+    let mut extended = Vec::new();
+    // Increment the last non-FF byte and discard everything after it.
+    let bound = if let Some(end) = prefix.iter().rposition(|b| *b != 0xff) {
+        let bytes = if let Some(bytes) = upper.get_mut(..=end) {
+            bytes.copy_from_slice(&prefix[..=end]);
+            bytes
+        } else {
+            extended
+                .try_reserve_exact(end + 1)
+                .map_err(|_| CandidateError::Other(limit()))?;
+            extended.extend_from_slice(&prefix[..=end]);
+            extended.as_mut_slice()
+        };
+        bytes[end] += 1;
+        Some(&*bytes)
+    } else {
+        None
+    };
     let n = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
-    match successor(prefix, &mut upper) {
+    match bound {
         Some(upper) => candidate_statement(
             c,
             DELETE_RANGE_WITHIN,
@@ -318,39 +337,50 @@ pub(crate) struct Engine {
     /// The most request bytes one entry accepts (`input_budget_bytes`; `usize::MAX` = host admission only).
     budget: usize,
     connection: Mutex<Connection>,
+    pub(crate) memory: bool,
 }
 
 impl Engine {
     /// Opens (creating when empty) the native file the settings name and checks its durability posture. The 1.5.5
-    /// data step has already run (`migrate::run`); a file that is not this build's schema is refused, nothing written.
+    /// data step has already run (`migrate::run_location`); a file that is not this build's schema is refused, nothing written.
+    #[cfg(test)]
     pub(crate) fn open(settings: &Settings, budget: usize, mint: Mint<'_>) -> Result<Self, Fail> {
+        let location = settings.location()?;
+        Self::open_location(settings, budget, mint, &location)
+    }
+
+    pub(crate) fn open_location(
+        settings: &Settings,
+        budget: usize,
+        mint: Mint<'_>,
+        location: &schema::Location,
+    ) -> Result<Self, Fail> {
         let unknown = |text: &'static str| Fail::refused_because(refused::R_VERSION, text);
-        let path = schema::configured_path(Path::new(&settings.db_path)).map_err(|e| match e {
-            schema::Error::Unsupported => Fail::refused_because(
-                refused::R_CONFIG,
-                "db_path names a SQLite location this store cannot open (read-only and non-file URIs are refused)",
-            ),
-            _ => Fail::failed(failed::F_UNAVAILABLE),
-        })?;
+        let path = &location.path;
         let name = path.to_str().ok_or_else(|| {
             Fail::refused_because(refused::R_CONFIG, "db_path is not valid UTF-8")
         })?;
         #[cfg(unix)]
-        if name != ":memory:" {
+        if name != ":memory:" && location.create {
             use std::os::unix::fs::OpenOptionsExt;
             match std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(&path)
+                .open(path)
             {
                 Ok(file) => drop(file),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(Fail::failed(failed::F_UNAVAILABLE)),
             }
         }
-        let mut c = Connection::open(name).map_err(db)?;
+        let mut flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if name == ":memory:" || (cfg!(not(unix)) && location.create) {
+            flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        let mut c = Connection::open_with_flags(name, flags).map_err(db)?;
         c.busy_timeout(std::time::Duration::from_millis(settings.busy_timeout_ms))
             .map_err(db)?;
         let tx = c
@@ -440,6 +470,7 @@ impl Engine {
             authority: ids[2],
             budget,
             connection: Mutex::new(c),
+            memory,
         })
     }
 
@@ -593,6 +624,8 @@ impl Engine {
         let tx = Tx::begin(&mut c, DEFERRED).map_err(db)?;
         let g = generation(&tx, head.namespace)?;
         if !allow_change && pinned && head.generation != g {
+            drop(tx);
+            drop(c);
             out.put_pod(
                 wire::tag::SCAN_DONE,
                 &wire::ScanDone {
@@ -614,6 +647,7 @@ impl Engine {
         // SCAN_DONE precedes the rows, so stage each key and value together as the ROW tail.
         let mut rows: Vec<(u32, SecureVec)> = Vec::new();
         let mut used = 0usize;
+        let mut encoded = record_size(std::mem::size_of::<wire::ScanDone>()).ok_or_else(limit)?;
         let mut more = false;
         while let Some(row) = cursor.next().map_err(db)? {
             let key = row
@@ -624,18 +658,17 @@ impl Engine {
             if !key.starts_with(prefix) {
                 break;
             }
-            // SQLite's substr() of a zero-length BLOB is NULL, so the former filter never matched the empty key,
-            // even under the empty prefix. It sorts first; skip it.
-            if key.is_empty() {
-                continue;
-            }
             let value = row
                 .get_ref(1)
                 .map_err(|_| corrupt())?
                 .as_blob()
                 .map_err(|_| corrupt())?;
             let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
-            if rows.len() == max_rows || size > max_bytes - used {
+            let row_size = size
+                .checked_add(std::mem::size_of::<wire::RowRec>())
+                .and_then(record_size)
+                .unwrap_or(usize::MAX);
+            if rows.len() == max_rows || size > max_bytes - used || row_size > OUT_MAX - encoded {
                 more = true;
                 break;
             }
@@ -646,6 +679,20 @@ impl Engine {
             tail.extend(value).map_err(|_| limit())?;
             rows.push((key_len, tail));
             used += size;
+            encoded += row_size;
+        }
+        // A final row needs no cursor. Once a following row is observed, make room
+        // for NEXT, rolling back the last staged row if its cursor would overflow.
+        while more {
+            let Some((key_len, tail)) = rows.last() else {
+                break;
+            };
+            if record_size(*key_len as usize).is_some_and(|n| n <= OUT_MAX - encoded) {
+                break;
+            }
+            encoded -=
+                record_size(std::mem::size_of::<wire::RowRec>() + tail.len()).ok_or_else(limit)?;
+            rows.pop();
         }
         // The staged rows and generation now own the entire page. Other operations can use
         // the connection while the reply is written and each secure row buffer is wiped.
@@ -655,7 +702,7 @@ impl Engine {
         drop(c);
         if more && rows.is_empty() {
             return Err(invalid(
-                "one row is larger than the scan's max_bytes, so no page can hold it",
+                "one row is larger than the scan's max_bytes or encoded reply limit, so no page can hold it",
             ));
         }
         out.put_pod(

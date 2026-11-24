@@ -7,7 +7,7 @@
 //! declares `F_BLOCKING_FILE` and core runs every entry of it on its store lane.
 //!
 //! Round 31: `open` is this store's migration. It settles the settings bag, runs the 1.5.5 data step
-//! (`migrate::run`: one marker read when the file is current, nothing written then), asks the recoverable gate
+//! (`migrate::run_location`: one marker read when the file is current, nothing written then), asks the recoverable gate
 //! (`h.migrate_admit`) before the first data, DDL or marker write, and only then opens the native file.
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
@@ -26,7 +26,7 @@ use crate::settings;
 pub(crate) const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
-const OUT_MAX: u64 = 16 << 20;
+const OUT_MAX: u64 = crate::engine::OUT_MAX as u64;
 
 /// `read`, `scan`, `commit` and `clock` declare 60 s and `open` (its conversion included) 3,600 s (IF §10.6): lock
 /// contention up to `busy_timeout_ms` plus an fsync never reaches the watchdog.
@@ -89,8 +89,9 @@ impl Open for SqliteStore {
             <[u8; 32]>::try_from(digest.as_slice())
                 .map_err(|_| "STORE: the host's SHA-256 is not 32 bytes".to_owned())
         };
-        migrate::run(
-            &settled.settings.db_path,
+        let location = settled.settings.location()?;
+        migrate::run_location(
+            &location,
             &mut Env {
                 gate: &mut gate,
                 mint: &mut mint,
@@ -99,7 +100,14 @@ impl Open for SqliteStore {
             &Hooks::NONE,
         )
         .map_err(fail_of)?;
-        let engine = Engine::open(&settled.settings, settled.budget, &mut mint)?;
+        let engine =
+            Engine::open_location(&settled.settings, settled.budget, &mut mint, &location)?;
+        if engine.memory {
+            h.log(
+                level::WARN,
+                "SQLite store is in memory: all data will be lost when this process stops",
+            );
+        }
         Ok(SqliteStore {
             engine,
             canonical: settled.canonical,

@@ -12,12 +12,13 @@ Thanks for your interest in improving `busbar-store-sqlite`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `store-sqlite/` holds the plugin's logic and `store-sqlite-plugin/` is the thin `cdylib` that packages it as a droppable `kind: store` plugin. busbar itself is a git dependency
-pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `store-sqlite/` holds the plugin's logic and `store-sqlite-plugin/` is the thin `cdylib` that packages it as a droppable `kind: store` plugin. The runtime `busbar-plugin-abi` SDK and dev-only `busbar-plugin-test` safe test host
+are git dependencies pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
 and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
-at the pin); change them there, not here.
+at the dependency-table provenance revisions recorded in `Cargo.toml`); change them
+there, not here. Those revisions may differ from the SDK pin in `.busbar-ref`.
 
 ## This repo tests itself against busbar
 
@@ -39,7 +40,7 @@ this does not make the two complete dependency graphs or every resolved version 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-store-sqlite-plugin --lib
+cargo build --release --locked -p busbar-store-sqlite-plugin --lib --features dropped-in
 BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_store_sqlite_plugin.so" cargo test --release --workspace --locked
 ```
 
