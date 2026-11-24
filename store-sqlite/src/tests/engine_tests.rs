@@ -824,6 +824,138 @@ fn a_continued_scan_whose_generation_moved_is_stale_unless_it_allows_change() {
             .err()
             .expect("refused")
     ));
+    // ALLOW_CHANGE continues past a moved generation, even when the request also names the generation it began at.
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::SCAN_HEAD,
+        &wire::ScanHead {
+            dataset: DATASET,
+            namespace: NS,
+            flags: wire::SCAN_FLAG_AFTER
+                | wire::SCAN_FLAG_GENERATION
+                | wire::SCAN_FLAG_ALLOW_CHANGE,
+            max_rows: 10,
+            generation: page.generation,
+            max_bytes: u64::MAX,
+        },
+    )
+    .unwrap();
+    w.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+    w.put(wire::tag::SCAN_AFTER, b"a").unwrap();
+    let mut out = Reply::new();
+    e.scan(w.as_bytes(), &mut out).expect("answers");
+    let mut recs = Records::new(out.as_bytes());
+    let done = recs
+        .next_rec()
+        .unwrap()
+        .unwrap()
+        .pod::<wire::ScanDone>()
+        .unwrap();
+    assert_eq!(done.code, wire::SCAN_PAGE, "allowed to change, never stale");
+    assert_eq!(done.generation, page.generation + 1);
+    let mut keys: Vec<Vec<u8>> = vec![];
+    while let Some(rec) = recs.next_rec() {
+        let (head, tail) = rec.unwrap().pod_tail::<wire::RowRec>().unwrap();
+        keys.push(tail[..head.key_len as usize].to_vec());
+    }
+    assert_eq!(keys, vec![b"b".to_vec(), b"z".to_vec()]);
+}
+
+#[test]
+fn a_time_guard_with_unknown_flags_is_refused_by_read_and_commit() {
+    let e = engine();
+    let bad = || wire::TimeGuard {
+        flags: 0x4,
+        _r: 0,
+        not_before: 0,
+        before: 0,
+    };
+    let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
+    c.guard = bad();
+    assert!(
+        try_commit(&e, &c).is_err(),
+        "a malformed guard never applies"
+    );
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: DATASET,
+            guard: bad(),
+        },
+    )
+    .unwrap();
+    assert!(e.read(w.as_bytes(), &mut Reply::new()).is_err());
+    assert_eq!(get(&e, b"k"), None, "nothing was written");
+}
+
+#[test]
+fn a_read_or_scan_naming_another_dataset_is_refused() {
+    let e = engine();
+    seed(&e, &[b"a"]);
+    let mut read = Reply::new();
+    read.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: [1; 16],
+            guard: unguarded(),
+        },
+    )
+    .unwrap();
+    read.put_pod_tail(
+        wire::tag::ADDRESS,
+        &wire::AddressRec { namespace: NS },
+        b"a",
+    )
+    .unwrap();
+    assert!(is_invalid(
+        &e.read(read.as_bytes(), &mut Reply::new())
+            .expect_err("another dataset")
+    ));
+    let mut scan = Reply::new();
+    scan.put_pod(
+        wire::tag::SCAN_HEAD,
+        &wire::ScanHead {
+            dataset: [1; 16],
+            namespace: NS,
+            flags: 0,
+            max_rows: 10,
+            generation: 0,
+            max_bytes: u64::MAX,
+        },
+    )
+    .unwrap();
+    scan.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+    assert!(is_invalid(
+        &e.scan(scan.as_bytes(), &mut Reply::new())
+            .expect_err("another dataset")
+    ));
+}
+
+#[test]
+fn an_exhausted_generation_refuses_the_commit_and_writes_nothing() {
+    let e = engine();
+    e.connection()
+        .execute(
+            "INSERT INTO records VALUES(?1,?2,?3)",
+            rusqlite::params![
+                wire::GENERATION_NS.as_slice(),
+                NS.as_slice(),
+                u64::MAX.to_le_bytes().as_slice()
+            ],
+        )
+        .unwrap();
+    assert!(is_invalid(
+        &try_commit(&e, &candidate(1, 1, vec![put(b"k", b"v")]))
+            .err()
+            .expect("refused")
+    ));
+    assert_eq!(get(&e, b"k"), None);
+    let slots: i64 = e
+        .connection()
+        .query_row("SELECT count(*) FROM slots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(slots, 0, "not even the slot record");
 }
 
 #[test]
@@ -1152,6 +1284,24 @@ fn a_native_file_with_a_mistyped_meta_value_is_refused_as_unknown() {
     {
         let c = rusqlite::Connection::open(scratch.0.join("native.db")).unwrap();
         c.execute("UPDATE meta SET value=1 WHERE key='empty_origin'", [])
+            .unwrap();
+    }
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .err()
+        .expect("refused");
+    assert_eq!(fail.code(), refused::R_VERSION, "{}", fail.text());
+    assert!(fail.text().starts_with("UNKNOWN"), "{}", fail.text());
+}
+
+/// An identity meta row of the wrong length is what the file holds (UNKNOWN), not a read failure: the identity and
+/// format reads share the catalogue's error classes, where only SQLite's own failures are FAILED.
+#[test]
+fn a_native_file_with_a_short_identity_is_refused_as_unknown() {
+    let scratch = Scratch::new("short-identity");
+    drop(Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect("creates"));
+    {
+        let c = rusqlite::Connection::open(scratch.0.join("native.db")).unwrap();
+        c.execute("UPDATE meta SET value=x'0102' WHERE key='dataset'", [])
             .unwrap();
     }
     let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
@@ -1576,4 +1726,13 @@ fn file_uri_rw_never_creates_and_rwc_uses_the_decoded_path() {
     drop(existing);
     settings.db_path = path.to_str().unwrap().to_owned();
     assert!(Engine::open(&settings, usize::MAX, &mut identities()).is_ok());
+    // A `#` fragment ends the URI (SQLite ignores it): the same file, and a mode before it still reads `rw`.
+    let fragment = format!(
+        "file:{}?mode=rw#prod",
+        path.to_str().unwrap().replace(' ', "%20")
+    );
+    let location = crate::schema::configured_path(std::path::Path::new(&fragment))
+        .unwrap_or_else(|_| panic!("{fragment} names a location"));
+    assert_eq!(location.path, path.canonicalize().unwrap());
+    assert!(!location.create, "mode=rw, not `rw#prod`");
 }

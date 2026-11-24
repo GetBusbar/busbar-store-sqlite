@@ -144,24 +144,20 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
         return Ok(false);
     }
     for key in IDENTITY_KEYS {
-        let value: [u8; 16] = c
-            .query_row(
-                "SELECT value FROM meta WHERE key=?1 AND typeof(value)='blob' AND length(value)=16",
-                [key],
-                |r| r.get(0),
-            )
-            .map_err(|_| Error::Corrupt)?;
+        let value: [u8; 16] = sql(c.query_row(
+            "SELECT value FROM meta WHERE key=?1 AND typeof(value)='blob' AND length(value)=16",
+            [key],
+            |r| r.get(0),
+        ))?;
         if value == [0; 16] {
             return Err(Error::Corrupt);
         }
     }
-    let format: [u8; 4] = c
-        .query_row(
+    let format: [u8; 4] = sql(c.query_row(
             "SELECT value FROM meta WHERE key='physical_format' AND typeof(value)='blob' AND length(value)=4",
             [],
             |r| r.get(0),
-        )
-        .map_err(|_| Error::Corrupt)?;
+    ))?;
     if format != PHYSICAL_VERSION.to_le_bytes() {
         return Err(Error::Unsupported);
     }
@@ -205,16 +201,23 @@ pub(crate) struct Location {
     pub(crate) create: bool,
 }
 
-pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
+/// The configured location as written, with no file-system access: the plain path, or the file a `file:` URI names
+/// (decoded, not yet made absolute); `:memory:` and its URI spellings answer `:memory:` and `true` (nothing to resolve). `check` refuses with this.
+pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
     let mut create = true;
     let text = input.to_str().ok_or(Error::Unsupported)?;
     if text == ":memory:" {
-        return Ok(Location {
-            path: input.to_owned(),
-            create,
-        });
+        return Ok((
+            Location {
+                path: input.to_owned(),
+                create,
+            },
+            true,
+        ));
     }
     let path = if let Some(uri) = text.strip_prefix("file:") {
+        // SQLite ends a URI at its `#` fragment and ignores the fragment.
+        let uri = uri.split_once('#').map_or(uri, |(uri, _)| uri);
         let (name, query) = uri.split_once('?').unwrap_or((uri, ""));
         let mut mode = None;
         for parameter in query.split('&').filter(|p| !p.is_empty()) {
@@ -228,10 +231,13 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
         if mode == Some("memory")
             || (name == ":memory:" && matches!(mode, None | Some("rw" | "rwc")))
         {
-            return Ok(Location {
-                path: PathBuf::from(":memory:"),
-                create: true,
-            });
+            return Ok((
+                Location {
+                    path: PathBuf::from(":memory:"),
+                    create: true,
+                },
+                true,
+            ));
         }
         if !matches!(mode, None | Some("rw" | "rwc")) {
             return Err(Error::Unsupported);
@@ -279,6 +285,15 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
     } else {
         input.to_owned()
     };
+    Ok((Location { path, create }, false))
+}
+
+pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
+    let (location, memory) = parsed_path(input)?;
+    if memory {
+        return Ok(location);
+    }
+    let Location { path, create } = location;
     let path = if path.exists() {
         path.canonicalize().map_err(|_| Error::Unavailable)?
     } else {

@@ -278,7 +278,12 @@ fn detect(c: &Connection) -> Result<Option<Arm>, String> {
         Ok(Some(n)) => Some((n, "from a pre-release busbar 1.6 build")),
         Ok(None) => return Err("UNKNOWN: the native marker `meta.physical_format` is not a 4-byte store format; nothing was written".into()),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(rusqlite::Error::SqliteFailure(_, Some(m))) if m.starts_with("no such table") => None,
+        // No `meta` table, or a foreign one without these columns: no marker (the 1.5.5 detect decides).
+        Err(rusqlite::Error::SqliteFailure(_, Some(m)))
+            if m.starts_with("no such table") || m.starts_with("no such column") =>
+        {
+            None
+        }
         Err(e) => return Err(store(e)),
     };
     if let Some((n, why)) = unsupported {
