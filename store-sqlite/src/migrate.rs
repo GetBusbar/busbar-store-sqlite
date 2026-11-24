@@ -166,8 +166,9 @@ fn legacy_tables() -> Result<Vec<Legacy>, String> {
 }
 
 const LIVE: &str = "LIVE_WRITER: another process holds this SQLite file open (a running busbar \
-    1.5.5 keeps it in WAL mode, idle or not; or a client such as the sqlite3 CLI): stop every \
-    1.5.5 instance and close the file's other clients, then start 1.6.0 again; nothing was written";
+    1.5.5 keeps it in WAL mode, idle or not; another busbar 1.6.0 converting it; or a client such as \
+    the sqlite3 CLI): stop every 1.5.5 instance, let another 1.6.0's conversion finish and close \
+    the file's other clients, then start 1.6.0 again; nothing was written";
 
 /// The data step on the file at `path`. `env.gate` is asked for the count of recoverable credentials
 /// before anything is written; its refusal is returned unchanged.
@@ -192,8 +193,16 @@ pub(crate) fn run_location(
     loop {
         attempt += 1;
         step(hooks, "detect")?;
-        if !std::fs::metadata(file).is_ok_and(|m| m.len() > 0) {
-            return Ok(Arm::Fresh);
+        // Only a missing or empty file is fresh: a file whose metadata cannot be read is not evidence of one.
+        match std::fs::metadata(file) {
+            Ok(m) if m.len() > 0 => {}
+            Ok(_) => return Ok(Arm::Fresh),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arm::Fresh),
+            Err(e) => {
+                return Err(format!(
+                    "STORE: the SQLite file could not be inspected ({e}); nothing was written"
+                ))
+            }
         }
         // Detect and the count run on a read-only connection, closed before the probe.
         let found = open(file, OpenFlags::SQLITE_OPEN_READ_ONLY, hooks.busy).and_then(|c| {

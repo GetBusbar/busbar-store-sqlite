@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
 //! SQLite connection settings; validation never opens a database.
 
 use std::collections::BTreeMap;
@@ -21,7 +22,10 @@ impl Settings {
                 crate::schema::Error::Unsupported => {
                     config("db_path names an unsupported SQLite location".into())
                 }
-                _ => Fail::failed(busbar_plugin_abi::fail::failed::F_UNAVAILABLE),
+                _ => Fail::failed_because(
+                    busbar_plugin_abi::fail::failed::F_UNAVAILABLE,
+                    "db_path names a file or directory that could not be resolved",
+                ),
             }
         })
     }

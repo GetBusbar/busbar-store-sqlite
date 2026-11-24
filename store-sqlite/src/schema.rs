@@ -49,7 +49,9 @@ fn sql<T>(value: rusqlite::Result<T>) -> Result<T, Error> {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
             Error::Busy
         }
-        _ => Error::Unavailable,
+        // SQLite itself failed; anything else (no row, a value of the wrong type) is what the file holds.
+        Some(_) => Error::Unavailable,
+        None => Error::Corrupt,
     })
 }
 
