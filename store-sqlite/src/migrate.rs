@@ -507,15 +507,14 @@ fn convert(
             if skip(tag, index - 1) {
                 continue;
             }
-            let mut parts = Vec::with_capacity(n);
-            for i in 0..n {
-                parts.push(cell(row.get_ref(i).map_err(store)?, name)?);
-            }
             key.clear();
             key.push(tag);
-            cells::encode(&parts[..width], &mut key);
             value.clear();
-            cells::encode(&parts[width..], &mut value);
+            for (columns, out) in [(0..width, &mut key), (width..n, &mut value)] {
+                for i in columns {
+                    cells::encode(&[cell(row.get_ref(i).map_err(store)?, name)?], out);
+                }
+            }
             sink(tag, &key, &value)?;
         }
     }
@@ -546,6 +545,8 @@ fn convert(
         );
         let mut st = c.prepare(&select).map_err(store)?;
         let mut rows = st.query([]).map_err(store)?;
+        let table_id = cells::value(&[Cell::Text(&table.name)]);
+        let mut offsets = Vec::with_capacity(columns.len() + 1);
         let mut headed = false;
         while let Some(row) = rows.next().map_err(store)? {
             index += 1;
@@ -554,34 +555,44 @@ fn convert(
                 // The head first, before the table's first row: the table id, its role, its key-cell count, then
                 // the name of every cell that follows the table id in its rows (the 1.5.5 reference names: this
                 // store's columns are the reference's). A table with no row has no head: nothing reads one.
-                let mut head = vec![
-                    Cell::Text(&table.name),
-                    Cell::Int(i64::from(table.role)),
-                    Cell::Int(i64::try_from(at.len()).unwrap_or(i64::MAX)),
-                ];
-                head.extend(table.columns.iter().map(|c| Cell::Text(c)));
                 key.clear();
                 key.push(table::HEAD);
-                cells::encode(&head[..1], &mut key);
+                key.extend_from_slice(&table_id);
                 value.clear();
-                cells::encode(&head, &mut value);
+                value.extend_from_slice(&table_id);
+                cells::encode(
+                    &[
+                        Cell::Int(i64::from(table.role)),
+                        Cell::Int(i64::try_from(at.len()).unwrap_or(i64::MAX)),
+                    ],
+                    &mut value,
+                );
+                for column in &table.columns {
+                    cells::encode(&[Cell::Text(column)], &mut value);
+                }
                 sink(table::HEAD, &key, &value)?;
             }
             if skip(table::ROW, index - 1) {
                 continue;
             }
-            let mut parts = vec![Cell::Text(&table.name)];
+            value.clear();
+            value.extend_from_slice(&table_id);
+            offsets.clear();
             for i in 0..columns.len() {
-                parts.push(cell(row.get_ref(i).map_err(store)?, &table.name)?);
+                offsets.push(value.len());
+                cells::encode(
+                    &[cell(row.get_ref(i).map_err(store)?, &table.name)?],
+                    &mut value,
+                );
             }
+            offsets.push(value.len());
+            // The key carries the same encoded cells, in primary-key order.
             key.clear();
             key.push(table::ROW);
-            cells::encode(&parts[..1], &mut key);
-            for i in &at {
-                cells::encode(&parts[1 + *i..2 + *i], &mut key);
+            key.extend_from_slice(&table_id);
+            for &i in &at {
+                key.extend_from_slice(&value[offsets[i]..offsets[i + 1]]);
             }
-            value.clear();
-            cells::encode(&parts, &mut value);
             sink(table::ROW, &key, &value)?;
         }
     }
@@ -658,12 +669,22 @@ fn verify(c: &Connection, legacy: &[Legacy], emitted: &[u64; TAGS]) -> Result<[i
             continue;
         }
         let written = ROWS.iter().any(|r| r.0 == tag) || tag == table::ROW;
-        let decoded = cells::decode(value).ok().filter(|_| written);
-        let decoded = decoded.ok_or_else(|| verify_text(tag, "an IMPORT row is not an R0 row"))?;
+        let invalid_row = || verify_text(tag, "an IMPORT row is not an R0 row");
+        if !written {
+            return Err(invalid_row());
+        }
+        // Validate the entire value. Only its first cell is needed to count a legacy table.
+        let mut first = None;
+        cells::visit(value, |cell| {
+            if first.is_none() {
+                first = Some(cell);
+            }
+        })
+        .map_err(|_| invalid_row())?;
         rows[usize::from(tag)] += 1;
         if tag == table::ROW {
-            let at = match decoded.first() {
-                Some(Cell::Text(name)) => legacy.iter().position(|t| t.name == *name),
+            let at = match first {
+                Some(Cell::Text(name)) => legacy.iter().position(|t| t.name == name),
                 _ => None,
             };
             let at = at.ok_or_else(|| verify_text(tag, "a legacy row names no 1.5.5 table"))?;
