@@ -1409,7 +1409,7 @@ fn long_range_prefix_keeps_a_precise_upper_bound() {
     };
     for leading in [b'a', 0xff] {
         let e = engine();
-        let c = e.connection();
+        let mut c = e.connection();
         let prefix = [vec![leading; 70], vec![0x10]].concat();
         for suffix in 0..2000u32 {
             let key = [vec![leading; 70], vec![0x20], suffix.to_be_bytes().to_vec()].concat();
