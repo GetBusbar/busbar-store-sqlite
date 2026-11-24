@@ -914,3 +914,7 @@ fn apply(tx: &Connection, m: &Mut<'_>) -> Result<(), CandidateError> {
         _ => Err(corrupt().into()),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/observation_tests.rs"]
+mod observation_tests;

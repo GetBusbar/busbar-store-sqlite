@@ -687,8 +687,24 @@ fn two_nodes_booted_together_migrate_once() {
         ..Hooks::NONE
     };
     let arms: Vec<Result<Arm, String>> = std::thread::scope(|s| {
-        let a = s.spawn(|| go(path_text(&path), &mut admit, &hooks()));
-        let b = s.spawn(|| go(path_text(&path), &mut admit, &hooks()));
+        let (notify_a, wait_a) = std::sync::mpsc::channel();
+        let (notify_b, wait_b) = std::sync::mpsc::channel();
+        let worker = |notify: std::sync::mpsc::Sender<()>, wait: std::sync::mpsc::Receiver<()>| {
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let before_probe = |_: &Path| {
+                if first.swap(false, Ordering::Relaxed) {
+                    notify.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            };
+            let hooks = Hooks {
+                before_probe: &before_probe,
+                ..hooks()
+            };
+            go(path_text(&path), &mut admit, &hooks)
+        };
+        let a = s.spawn(move || worker(notify_a, wait_b));
+        let b = s.spawn(move || worker(notify_b, wait_a));
         vec![a.join().unwrap(), b.join().unwrap()]
     });
     assert_eq!(
@@ -705,4 +721,29 @@ fn two_nodes_booted_together_migrate_once() {
     let (tags, _, _) = summary(&rows);
     let (held, emitted) = tags[usize::from(table::ROW)];
     assert!(held > 0 && held == emitted, "{held} {emitted}");
+}
+
+#[test]
+fn file_uri_migrates_the_canonical_decoded_legacy_file() {
+    let original = scratch(RECOVERABLE);
+    let path = original.with_file_name("legacy store.db");
+    std::fs::rename(&original, &path).unwrap();
+    let uri = format!(
+        "file:{}?mode=rw&cache=private",
+        path_text(&path).replace(' ', "%20")
+    );
+    assert_eq!(go(&uri, &mut admit, &quick()), Ok(Arm::Migrated));
+    assert_eq!(go(path_text(&path), &mut admit, &quick()), Ok(Arm::Current));
+    assert!(!import(&path).is_empty());
+}
+
+#[test]
+fn unsupported_uri_cannot_migrate_a_legacy_file() {
+    let path = scratch(RECOVERABLE);
+    let before = std::fs::read(&path).unwrap();
+    let uri = format!("file:{}?mode=ro", path_text(&path));
+    assert!(go(&uri, &mut admit, &quick())
+        .unwrap_err()
+        .starts_with("CONFIG:"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
