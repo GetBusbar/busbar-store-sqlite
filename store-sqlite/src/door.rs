@@ -21,8 +21,8 @@ use crate::engine::Engine;
 use crate::migrate::{self, Env, Hooks};
 use crate::settings;
 
-/// The JSON Schema of the settings bag. It covers every shape `open` accepts (round 31): the current one and a
-/// 1.5.x bag, whose other keys the store drops and states back through CONFIG.
+/// The settings schema describes the current timeout range. During upgrades, `open` also accepts
+/// legacy timeout values, clamps or removes them, and returns the canonical bag through CONFIG.
 pub(crate) const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
