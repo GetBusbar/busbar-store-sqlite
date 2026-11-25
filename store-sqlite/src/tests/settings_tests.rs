@@ -5,7 +5,7 @@
 //! accepts (IF §7.2 round 31: an older bag included).
 
 use crate::door::SETTINGS_SCHEMA;
-use crate::settings::{settle, Settled, MAX_BUSY_MS};
+use crate::settings::{budget_floor, settle, Settled, MAX_BUSY_MS};
 
 fn canonical(settled: &Settled) -> serde_json::Value {
     serde_json::from_slice(settled.canonical.as_ref().expect("a converted bag")).expect("JSON")
@@ -317,4 +317,37 @@ fn check_refuses_the_db_path_spellings_open_refuses() {
     let settings = settle(missing.as_bytes()).unwrap().settings;
     assert!(settings.check_location().is_ok());
     assert!(settings.location().is_err(), "open reports it");
+}
+
+/// B1 (STORE-ATOMIC, lane 1A): `open` refuses an input budget below the store's declared `max_out` (the one commit
+/// bound core sizes a commit by, 16 MiB), R_CONFIG naming both numbers. `max_out` itself opens, and so does the
+/// default: no `input_budget_bytes` is no budget (`usize::MAX`), a 1.5.5 bag settles to no budget too.
+#[test]
+fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open() {
+    let max_out = crate::engine::OUT_MAX;
+    assert_eq!(max_out, 16 << 20, "the declared max_out");
+    let below = budget_floor(max_out - 1);
+    assert!(below.is_err(), "a budget one byte under max_out is refused");
+    let fail = below.expect_err("asserted above");
+    assert_eq!(fail.code(), busbar_plugin_abi::fail::refused::R_CONFIG);
+    assert_eq!(
+        fail.text(),
+        "input_budget_bytes 16777215 is below this store's max_out 16777216: core sizes one commit up to \
+         max_out, so a smaller input budget would refuse it; set input_budget_bytes to at least 16777216 or omit it"
+    );
+    assert!(budget_floor(max_out).is_ok(), "a budget of max_out opens");
+    for bag in [
+        &b""[..],
+        b"null",
+        b"{}",
+        br#"{"db_path":":memory:"}"#,
+        br#"{"busy_timeout_ms":2147483647,"license_key":{"env":"X"}}"#,
+    ] {
+        let settled = settle(bag).expect("accepted");
+        assert!(
+            budget_floor(settled.budget).is_ok(),
+            "the default budget opens: {}",
+            String::from_utf8_lossy(bag)
+        );
+    }
 }

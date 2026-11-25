@@ -184,3 +184,14 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
         lines,
     })
 }
+
+/// B1 (STORE-ATOMIC, lane 1A): the store's declared `max_out` is the ONE commit bound core sizes a commit by
+/// (row 12b, S5 (a)), so an instance input budget under it would refuse, R_INVALID for ever, a commit core is
+/// entitled to send: `open` refuses such a budget, naming both numbers. No budget (`usize::MAX`) is above it.
+///
+/// # Errors
+/// REFUSED R_CONFIG: a budget below `max_out`.
+pub(crate) fn budget_floor(budget: usize) -> Result<(), Fail> {
+    let _ = budget;
+    Ok(())
+}

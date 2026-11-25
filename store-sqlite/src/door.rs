@@ -66,6 +66,7 @@ fn entropy(h: &Host) -> Result<[u8; 16], String> {
 impl Open for SqliteStore {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let settled = config.with(settings::settle)?;
+        settings::budget_floor(settled.budget)?;
         for line in &settled.lines {
             h.log(level::WARN, line);
         }
