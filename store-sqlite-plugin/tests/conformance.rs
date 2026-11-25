@@ -196,17 +196,16 @@ fn open_converts_a_1_5_5_file_in_place_and_poisons_the_old_open() {
     );
 }
 
-/// A 1.5.5 bag may carry `license_key` as a secret reference. Core's binder refuses a reference at a position the
-/// image does not declare (BUSBAR-9007, a stray secret), so the image declares `/license_key` as a D_SECRET_PATH;
-/// the open still drops the key. Core's migration marks that pointer legacy, and a mark off the image's secret
-/// paths is refused as config.
+/// A 1.5.5 bag may carry `license_key` as a secret reference. 2A-sec option B: the image declares no secret
+/// position for it (a declared D_SECRET_PATH refuses the plain 1.5.5 string on a canonical bind, BUSBAR-9007), so
+/// an unstamped boot hands the reference through unbound and unresolved, and the open drops the key. Core's
+/// migration marks only jwt-bearer credential slots legacy, never this one.
 #[test]
-fn a_license_key_secret_reference_in_a_1_5_5_bag_is_a_declared_secret_path() {
+fn an_unstamped_1_5_5_license_key_env_reference_opens_and_is_dropped() {
     let scratch = Scratch::new("license-key-path");
     let path = scratch.db();
     let h = busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, FakeNeeds::new())
         .unwrap_or_else(|refusal| panic!("the plugin image is admitted: {refusal:?}"));
-    h.mark_legacy("converted", &["/license_key"]);
     let opened = h.open_converting(
         "converted",
         &bag(
