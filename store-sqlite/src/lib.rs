@@ -23,6 +23,9 @@ mod settings;
 pub use door::{SqliteStore, PLUGIN};
 
 #[cfg(test)]
+#[path = "tests/crash_tests.rs"]
+mod crash_tests;
+#[cfg(test)]
 #[path = "tests/engine_tests.rs"]
 mod engine_tests;
 #[cfg(test)]
