@@ -11,7 +11,7 @@
 //! (`h.migrate_admit`) before the first data, DDL or marker write, and only then opens the native file.
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Hash, Host, HostExt};
+use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{settled, Full, Out, Reply, Writer, CEIL_OPEN};
@@ -83,8 +83,8 @@ impl Open for SqliteStore {
                 );
                 bytes.extend_from_slice(part);
             }
-            let digest = h
-                .digest(Hash::Sha256, &bytes)
+            let mut digest = Digest::empty();
+            h.digest_into(Hash::Sha256, &bytes, &mut digest)
                 .map_err(|_| "STORE: the host's SHA-256 is unavailable".to_owned())?;
             <[u8; 32]>::try_from(digest.as_slice())
                 .map_err(|_| "STORE: the host's SHA-256 is not 32 bytes".to_owned())
@@ -129,7 +129,12 @@ impl Open for SqliteStore {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.facts(store::F_BLOCKING_FILE)
+        // `FB_ATOMIC_COMMIT` (M17): `Engine::commit` is one BEGIN IMMEDIATE transaction under the connection's
+        // mutex; the slot judgement, every fence, the guard and every predicate are read before the first write, and
+        // the slot row, the mutations and the generations commit together or roll back (a dropped or failed
+        // transaction rolls back). `max_out` is also the per-instance commit bound core sizes a commit by (12b;
+        // 16 MiB, above the 256 KiB floor).
+        d.facts(store::F_BLOCKING_FILE | store::FB_ATOMIC_COMMIT)
             .schema(SETTINGS_SCHEMA)
             .max_out(OUT_MAX)
             .ref_path("/db_path")
@@ -164,7 +169,8 @@ impl Store for SqliteStore {
             self.engine.admit(bytes)?;
             // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is
             // the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
-            let digest = h.digest(Hash::Sha256, bytes)?;
+            let mut digest = Digest::empty();
+            h.digest_into(Hash::Sha256, bytes, &mut digest)?;
             let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
                 Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes")
             })?;
