@@ -79,7 +79,7 @@ store:
 |---|---|---|---|
 | `db_path` | no | `busbar-governance.db` | Path to the SQLite database file, or a `file:` URI naming one (created `0600` like a plain path; only `mode=rw`, `mode=rwc`, `mode=memory` and `cache=private` are accepted for writable runtime access; locking/VFS overrides and shared-cache aliases are refused; missing `mode=rw` files are an open error, and the plugin refuses `mode=ro`). `:memory:` (or a `file:` URI with `mode=memory`) opens an in-process, non-durable database: everything, including `op_id` dedupe receipts and redeemed single-use tokens, is lost on restart. The plugin logs an explicit WARN when opening a memory database. The ABI info response still declares the static `DUR_LOCAL` durability value; it does not report memory stores as ephemeral. |
 | `busy_timeout_ms` | no | `5000` | SQLite's `busy_timeout`, in milliseconds. `0` is accepted (a deliberate "never retry, fail fast on any contention" setting). An unsigned whole-number token above 25000 is clamped to 25000 (under core's 30 s store call budget), with a WARN. Other non-null values, including negatives, `-0`, fractions and strings, are dropped with a WARN and use the default. |
-| `input_budget_bytes` | no | host admission only | Positive integer fitting the platform's `usize`; limits the input bytes accepted by one store entry. `null`, zero and invalid types are refused. |
+| `input_budget_bytes` | no | host admission only | Positive integer fitting the platform's `usize`, at least the store's `max_out` (16777216); limits the input bytes accepted by one store entry. `null`, zero and invalid types are refused. |
 
 **`db_path` must be an explicit absolute path in any real deployment.** The
 `busbar-governance.db` default is resolved relative to the engine
@@ -106,7 +106,9 @@ A present `db_path` must be a nonblank string or `null`; a wrong type or blank
 string is a config error. Missing or explicit `null` values for `db_path` and
 `busy_timeout_ms` use their defaults. In particular, a template that renders
 `db_path` as `null` opens the default relative path. `input_budget_bytes`, when
-present, must be a positive integer; it does not accept `null`.
+present, must be a positive integer; it does not accept `null`. It may not be below the store's `max_out`
+(16777216, 16 MiB): core sizes one commit up to that bound, so `open` refuses a smaller budget as config, naming
+both numbers.
 
 ## Build
 
