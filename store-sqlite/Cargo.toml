@@ -30,7 +30,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 [dev-dependencies]
 jsonschema = { workspace = true }
 # The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true }
+busbar-plugin-test = { workspace = true, features = ["test-seal"] }
 # Native regression injects a commit failure and counts statements per commit (trace_v2).
 rusqlite = { workspace = true, features = ["hooks", "trace", "limits"] }
 
