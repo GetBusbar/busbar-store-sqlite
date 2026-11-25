@@ -226,7 +226,7 @@ fn commit_admits_the_input_budget_before_the_host_hashes_the_candidate() {
         .find("self.engine.admit(bytes)?;")
         .expect("the door admits a commit candidate");
     let digest = door
-        .find("h.digest(Hash::Sha256, bytes)")
+        .find("h.digest_into(Hash::Sha256, bytes, &mut digest)")
         .expect("the door hashes a commit candidate");
     assert!(
         admit < digest,

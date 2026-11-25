@@ -63,13 +63,15 @@ fn the_store_suite_holds_for_this_plugin() {
     );
 }
 
+/// The budget is above the commit bound the store declares (`max_out`, 16 MiB: INTERFACE-MOVE row 12b, S5 (a)):
+/// core sizes a commit up to that bound, and the suite's M17 `atomic` case commits a candidate that fills it.
 #[test]
 fn the_store_suite_holds_with_an_input_budget_and_a_short_busy_timeout() {
     let scratch = Scratch::new("budget");
     suites::store(
         &PLUGIN,
         &bag(
-            serde_json::json!({"input_budget_bytes": 1_048_576, "busy_timeout_ms": 250}),
+            serde_json::json!({"input_budget_bytes": 33_554_432, "busy_timeout_ms": 250}),
             &scratch.per_instance(),
         ),
         FakeNeeds::new(),
