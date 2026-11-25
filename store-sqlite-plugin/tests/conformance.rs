@@ -226,6 +226,66 @@ fn a_license_key_secret_reference_in_a_1_5_5_bag_is_a_declared_secret_path() {
     );
 }
 
+/// An environment variable no test sets: a `{env: UNSET}` reference to it resolves to nothing.
+const UNSET: &str = "BUSBAR_SQLITE_LICENSE_KEY_NEVER_SET";
+
+/// Open `extra` over a fresh file as an unstamped (converting) boot with no secret scripted, so a secret lookup
+/// would fail the open; return the settled bag.
+fn open_unstamped(case: &str, extra: serde_json::Value) -> (serde_json::Value, PathBuf, Scratch) {
+    let scratch = Scratch::new(case);
+    let path = scratch.db();
+    let h = busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, FakeNeeds::new())
+        .unwrap_or_else(|refusal| panic!("the plugin image is admitted: {refusal:?}"));
+    let opened = h.open_converting(case, &bag(extra, &path));
+    assert!(opened.is_ok(), "{case}: open: {:?}", opened.err());
+    drop(opened);
+    assert!(h.seen().is_empty(), "{case}: the open made no Need");
+    let settled = h.settled(case).expect("the open settles");
+    let kept = serde_json::from_slice(settled.config_json.as_slice()).expect("settled JSON");
+    (kept, path, scratch)
+}
+
+/// 2A-sec option B (LICENSE-KEY-B): an unstamped 1.5.5 bag's `license_key`, a plain string or a reference to an
+/// unset variable, opens and is dropped, and no secret is looked up for it.
+#[test]
+fn an_unstamped_1_5_5_license_key_plain_or_an_unset_env_reference_opens_and_is_dropped() {
+    assert!(std::env::var_os(UNSET).is_none(), "{UNSET} is not set");
+    for (case, key) in [
+        ("license-key-plain", serde_json::json!("plain-1.5.5-key")),
+        ("license-key-unset-env", serde_json::json!({ "env": UNSET })),
+    ] {
+        let (kept, path, _scratch) =
+            open_unstamped(case, serde_json::json!({ "license_key": key }));
+        assert_eq!(
+            kept,
+            serde_json::json!({ "db_path": path }),
+            "{case}: license_key is dropped"
+        );
+    }
+}
+
+/// 2A-sec option B (LICENSE-KEY-B): `/license_key` is no secret position of this image. A stamped bag binds
+/// canonically, and core's binder refuses a plain string at a declared D_SECRET_PATH (BUSBAR-9007 "is not a secret
+/// reference"); with no such declaration the plain 1.5.5 key checks, and settle drops it.
+#[test]
+fn a_canonical_check_of_a_plain_license_key_is_not_refused_as_a_secret_position() {
+    let scratch = Scratch::new("license-key-canonical");
+    let h = busbar_plugin_test::suites::harness::Harness::admit(&PLUGIN, FakeNeeds::new())
+        .unwrap_or_else(|refusal| panic!("the plugin image is admitted: {refusal:?}"));
+    let checked = h.check(
+        "canonical",
+        &bag(
+            serde_json::json!({"license_key": "plain-1.5.5-key"}),
+            &scratch.db(),
+        ),
+    );
+    assert!(
+        checked.is_ok(),
+        "a plain license_key is no secret reference to refuse: {:?}",
+        checked.err()
+    );
+}
+
 /// B1 (STORE-ATOMIC, lane 1A): `open` refuses an instance input budget below the store's declared `max_out`
 /// (16 MiB, the one commit bound core sizes a commit by), REFUSED R_CONFIG naming both numbers.
 #[test]
