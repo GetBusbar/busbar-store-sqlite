@@ -126,7 +126,10 @@ impl Open for SqliteStore {
         // No endpoint: the store dials nothing (TRANSPORT-SECURITY-POLICY §5: a local file).
         // A db_path spelling open refuses (`mode=ro`, a VFS or locking override) is refused here too, with no I/O:
         // resolving the location is open's.
-        settings::settle(config)?.settings.check_location()
+        // k1: the same floor `open` runs, so `--validate` refuses the budget `open` refuses.
+        let settled = settings::settle(config)?;
+        settings::budget_floor(settled.budget)?;
+        settled.settings.check_location()
     }
 
     fn describe(d: &mut Describe<'_>) {
