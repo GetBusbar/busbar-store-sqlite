@@ -13,13 +13,13 @@ fn canonical(settled: &Settled) -> serde_json::Value {
 
 #[test]
 fn settings_keep_what_155_used_and_drop_every_other_key_with_one_line_each() {
-    let bag = br#"{"db_path":"x.db","busy_timeout_ms":731,"license_key":{"env":"SQLITE_LICENSE_SENTINEL"},"input_budget_bytes":4096,"future":[1,{"nested":true}]}"#;
+    let bag = br#"{"db_path":"x.db","busy_timeout_ms":731,"license_key":{"env":"SQLITE_LICENSE_SENTINEL"},"input_budget_bytes":33554432,"future":[1,{"nested":true}]}"#;
     let settled = settle(bag).expect("a 1.5.5 bag converts");
     assert_eq!(
         canonical(&settled),
-        serde_json::json!({"db_path": "x.db", "busy_timeout_ms": 731, "input_budget_bytes": 4096})
+        serde_json::json!({"db_path": "x.db", "busy_timeout_ms": 731, "input_budget_bytes": 33554432})
     );
-    assert_eq!(settled.budget, 4096);
+    assert_eq!(settled.budget, 33554432);
     assert_eq!(settled.lines.len(), 2, "{:?}", settled.lines);
     for key in ["license_key", "future"] {
         assert_eq!(
@@ -159,8 +159,19 @@ fn the_schema_and_open_agree_on_every_bag() {
         (r#"null"#, true),
         (r#"{"db_path":null,"busy_timeout_ms":null}"#, true),
         (
-            r#"{"db_path":":memory:","busy_timeout_ms":0,"input_budget_bytes":1024}"#,
+            r#"{"db_path":":memory:","busy_timeout_ms":0,"input_budget_bytes":16777216}"#,
             true,
+        ),
+        (r#"{"input_budget_bytes":1024}"#, false),
+        (r#"{"input_budget_bytes":16777215}"#, false),
+        // u1: a 1.5.x bag's budget under max_out is dropped at settle, so the upgraded bag opens.
+        (
+            r#"{"license_key":{"env":"X"},"input_budget_bytes":1024}"#,
+            true,
+        ),
+        (
+            r#"{"license_key":{"env":"X"},"input_budget_bytes":0}"#,
+            false,
         ),
         (r#"{"busy_timeout_ms":25000}"#, true),
         (r#"{"db_path":" "}"#, false),
@@ -176,7 +187,9 @@ fn the_schema_and_open_agree_on_every_bag() {
         // `settle` converts a bag the schema refuses only where 1.5.x accepted it (a larger or fractional
         // busy_timeout_ms is clamped or dropped); the bag shapes above that it refuses are refused by both.
         if !text.contains("busy_timeout_ms\":-1") && !text.contains("25001") {
-            assert_eq!(settle(text.as_bytes()).is_ok(), accepted, "open: {text}");
+            // What `open` runs: settle, then the floor (B1); `check` runs the same (k1).
+            let opens = settle(text.as_bytes()).and_then(|s| budget_floor(s.budget));
+            assert_eq!(opens.is_ok(), accepted, "open: {text}");
         }
     }
     // A 1.5.x bag with other keys is the shape `open` accepts and the schema also covers (round 31).
@@ -350,4 +363,64 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
             String::from_utf8_lossy(bag)
         );
     }
+}
+
+/// u1 (designer 1, STORE-ATOMIC-POINTS 21:44): a 1.5.x bag's budget under `max_out` is dropped at settle with its log
+/// line, so an upgraded config always opens. A bag `settle` converts (a key dropped or a busy timeout clamped) is a
+/// 1.5.x bag; its budget at or above `max_out` stays, one under it goes with one line naming the key and both
+/// numbers, and the bag settles to no budget. A current bag's budget under `max_out` is not dropped: `open` refuses it.
+#[test]
+fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens() {
+    let settled = settle(br#"{"db_path":"x.db","license_key":"x","input_budget_bytes":4096}"#)
+        .expect("converts");
+    assert_eq!(
+        settled.budget,
+        usize::MAX,
+        "the 1.5.x bag's budget under max_out is dropped"
+    );
+    assert_eq!(canonical(&settled), serde_json::json!({"db_path": "x.db"}));
+    assert_eq!(
+        settled.lines,
+        vec![
+            "Removed obsolete license_key; SQLite does not use this setting.".to_owned(),
+            "Removed input_budget_bytes: 4096 is below this store's max_out 16777216, so the upgraded bag keeps no \
+             input budget."
+                .to_owned(),
+        ]
+    );
+    assert!(
+        budget_floor(settled.budget).is_ok(),
+        "the upgraded bag opens"
+    );
+    let again = settle(settled.canonical.as_deref().expect("converted")).expect("accepted");
+    assert_eq!(again.canonical, None, "the settled bag is a fixed point");
+    // A clamped busy timeout makes a 1.5.x bag too; max_out itself stays.
+    let clamped = settle(br#"{"busy_timeout_ms":2147483647,"input_budget_bytes":16777215}"#)
+        .expect("converts");
+    assert_eq!(clamped.budget, usize::MAX);
+    let at = settle(br#"{"license_key":"x","input_budget_bytes":16777216}"#).expect("converts");
+    assert_eq!(at.budget, 16777216);
+    // A current bag keeps what it says, and open's floor refuses it.
+    let current = settle(br#"{"input_budget_bytes":4096}"#).expect("accepted");
+    assert_eq!(current.budget, 4096);
+    assert!(budget_floor(current.budget).is_err());
+}
+
+/// s1 (designer 1, STORE-ATOMIC-POINTS 21:44): the schema's minimum for `input_budget_bytes` equals `max_out`, pinned to
+/// the const `open`'s floor reads. It is stated for a current bag (only the keys 1.6 reads); a 1.5.x bag keeps the
+/// positive minimum, because settle drops its budget under `max_out` and the upgraded bag opens (u1), and core
+/// validates the bag against this schema before `open`.
+#[test]
+fn the_schema_minimum_for_a_current_bag_is_max_out() {
+    let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).unwrap();
+    assert_eq!(
+        schema["then"]["properties"]["input_budget_bytes"]["minimum"],
+        serde_json::json!(crate::engine::OUT_MAX),
+        "a current bag's input_budget_bytes minimum is max_out"
+    );
+    assert_eq!(
+        schema["if"],
+        serde_json::json!({"propertyNames": {"enum": ["db_path", "busy_timeout_ms", "input_budget_bytes"]}}),
+        "the max_out minimum binds every bag that holds only the keys 1.6 reads"
+    );
 }

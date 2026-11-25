@@ -249,3 +249,53 @@ fn open_refuses_an_input_budget_below_max_out() {
         "{text}"
     );
 }
+
+/// k1 (designer 1, STORE-ATOMIC-POINTS 21:44): `check` calls the same `budget_floor` `open` does, so `--validate`
+/// refuses the budget `open` refuses, REFUSED R_CONFIG naming both numbers.
+#[test]
+fn check_refuses_an_input_budget_below_max_out() {
+    let host = StoreHarness::admit(&PLUGIN, FakeNeeds::new()).expect("the Store image admits");
+    let case = StoreCase::new(
+        "floor",
+        br#"{"db_path":":memory:","input_budget_bytes":16777215}"#.to_vec(),
+    );
+    let text = match host.check(&case) {
+        Err(OpenError::Config { code, text, .. }) if code == refused::R_CONFIG => Some(text),
+        _ => None,
+    };
+    assert!(
+        text.is_some(),
+        "check refuses a budget one byte under max_out as config"
+    );
+    let text = text.unwrap_or_default();
+    assert!(
+        text.contains("16777215") && text.contains("max_out 16777216"),
+        "{text}"
+    );
+    let at = StoreCase::new(
+        "floor",
+        br#"{"db_path":":memory:","input_budget_bytes":16777216}"#.to_vec(),
+    );
+    assert!(host.check(&at).is_ok(), "check accepts a budget of max_out");
+}
+
+/// u1 (designer 1, STORE-ATOMIC-POINTS 21:44): a 1.5.x bag's budget under `max_out` is dropped at settle with its log
+/// line, so the upgraded config opens and states the bag back without it.
+#[test]
+fn a_1_5_5_bags_budget_under_max_out_is_dropped_and_the_bag_opens() {
+    let scratch = Scratch::new("upgraded-budget");
+    let path = scratch.db();
+    let expected = serde_json::to_vec(&serde_json::json!({ "db_path": path })).expect("a bag");
+    suites::migrate(
+        &PLUGIN,
+        &bag(
+            serde_json::json!({"license_key": {"env": "OBSOLETE"}, "input_budget_bytes": 4096}),
+            &path,
+        ),
+        FakeNeeds::new(),
+        MigrateExpect::Settled {
+            config: Some(&expected),
+            core_cfg: &[],
+        },
+    );
+}
