@@ -32,6 +32,12 @@ impl Subject for Native {
     fn jump_clock(&self, _seconds: u64) -> bool {
         false
     }
+    /// Arms the engine's own cut for this dataset's next commit; the same instance then serves the file the cut
+    /// left, as a restarted process would open it.
+    fn interrupt_next_commit(&self, writes: usize) -> bool {
+        crate::engine::cut::arm(self.0.backend.info().dataset.0, writes);
+        true
+    }
 }
 
 /// A scratch directory under the system temp directory, removed when dropped.

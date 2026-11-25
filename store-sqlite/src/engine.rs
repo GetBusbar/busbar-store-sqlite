@@ -348,6 +348,64 @@ fn holds(c: &Connection, cond: &Cond<'_>) -> Result<bool, CandidateError> {
     Ok(slot::holds(cond.tag, cond.expected, Some(value)))
 }
 
+/// Crash injection for the native conformance subject (M17, `Subject::interrupt_next_commit`): a test arms the NEXT
+/// commit on one dataset to be cut after a number of its native writes (the slot row, each mutation, each
+/// generation, COMMIT), as a killed process cuts it. A cut before COMMIT leaves the transaction uncommitted and the
+/// dropped `Tx` rolls it back, which is what SQLite makes of a killed process's open transaction; a cut after COMMIT
+/// loses only the answer. Outside `cfg(test)` nothing can arm one and every commit runs whole.
+pub(crate) struct Cut(Option<usize>);
+
+impl Cut {
+    /// The cut armed for this dataset's next commit; taking it disarms it.
+    pub(crate) fn take(dataset: [u8; 16]) -> Self {
+        #[cfg(test)]
+        let armed = cut::take(dataset);
+        #[cfg(not(test))]
+        let armed = {
+            let _ = dataset;
+            None
+        };
+        Self(armed)
+    }
+
+    /// The commit is about to make its next native write (after COMMIT: to answer). FAILED when it is cut here,
+    /// every write the cut was armed with having been made.
+    pub(crate) fn at(&mut self) -> Result<(), Fail> {
+        match &mut self.0 {
+            Some(0) => Err(Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the commit was cut by the test's crash injection",
+            )),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// The armed cuts, per dataset (tests only).
+#[cfg(test)]
+pub(crate) mod cut {
+    use std::sync::{Mutex, PoisonError};
+
+    static ARMED: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
+
+    /// Arms `dataset`'s next commit to be cut after `writes` of its native writes.
+    pub(crate) fn arm(dataset: [u8; 16], writes: usize) {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        armed.retain(|(at, _)| *at != dataset);
+        armed.push((dataset, writes));
+    }
+
+    pub(super) fn take(dataset: [u8; 16]) -> Option<usize> {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = armed.iter().position(|(at, _)| *at == dataset)?;
+        Some(armed.swap_remove(at).1)
+    }
+}
+
 /// One opened dataset: its three facts and its connection.
 pub(crate) struct Engine {
     dataset: [u8; 16],
@@ -788,6 +846,8 @@ impl Engine {
         .map_err(|_| limit())?;
         // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
         self.bind(c.head.id.dataset)?;
+        // The native conformance subject's crash injection (tests only): see [`Cut`].
+        let mut cut = Cut::take(self.dataset);
         let mut conn = self.guard()?;
         let tx = Tx::begin(&mut conn, IMMEDIATE).map_err(db)?;
         let now = Self::now(&tx)?;
@@ -869,8 +929,11 @@ impl Engine {
         if let Some(verdict) = verdict {
             // A recorded no-effect verdict commits only its slot row; a self-fenced one writes nothing.
             if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
+                cut.at()?;
                 record(&tx, writer, index, seq, &fp, verdict, now)?;
+                cut.at()?;
                 tx.commit().map_err(db)?;
+                cut.at()?;
             }
             out.put_pod(wire::tag::COMMITTED, &answer(verdict.code()))?;
             return Ok(());
@@ -888,9 +951,11 @@ impl Engine {
         }
         // Step 6: the slot record, then the effects, then the generations, all in this transaction.
         if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
+            cut.at()?;
             record(&tx, writer, index, seq, &fp, Verdict::Applied, now)?;
         }
         for m in &c.mutations {
+            cut.at()?;
             match apply(&tx, m) {
                 Ok(()) => {}
                 Err(error) => {
@@ -904,10 +969,13 @@ impl Engine {
             }
         }
         for ((ns, _), next) in mutated_namespaces.into_iter().zip(advances) {
+            cut.at()?;
             put(&tx, wire::GENERATION_NS, &ns, &next.to_le_bytes())?;
         }
+        cut.at()?;
         // A COMMIT error can be ambiguous. Never turn it into a false refusal: it is FAILED, and core reads back.
         tx.commit().map_err(db)?;
+        cut.at()?;
         out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_APPLIED))?;
         Ok(())
     }
