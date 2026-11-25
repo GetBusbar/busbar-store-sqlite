@@ -48,7 +48,8 @@ clocks is unsupported.
 
 The store converts itself when it opens (there is no separate migrate step). `open` settles the settings
 bag first: a 1.5.5 bag keeps `db_path` and a whole-number `busy_timeout_ms` (clamped to 25,000 ms, with a
-log line), keeps `input_budget_bytes`, and drops every other key with one log line naming it; the canonical
+log line), keeps `input_budget_bytes` (dropped with a log line when below the store's `max_out`, so an upgraded
+bag always opens), and drops every other key with one log line naming it; the canonical
 bag is stated back to core, and a canonical bag is a fixed point. It then reads one marker in the file: a
 current file is opened with nothing written. A busbar 1.5.5 file is converted in place in one exclusive
 transaction (credentials, store revision, denylist and audit rows use their defined R0 column
@@ -107,8 +108,8 @@ string is a config error. Missing or explicit `null` values for `db_path` and
 `busy_timeout_ms` use their defaults. In particular, a template that renders
 `db_path` as `null` opens the default relative path. `input_budget_bytes`, when
 present, must be a positive integer; it does not accept `null`. It may not be below the store's `max_out`
-(16777216, 16 MiB): core sizes one commit up to that bound, so `open` refuses a smaller budget as config, naming
-both numbers.
+(16777216, 16 MiB): core sizes one commit up to that bound, so `open` and `check` refuse a smaller budget as config,
+naming both numbers, and the settings schema states that minimum for a current bag.
 
 ## Build
 

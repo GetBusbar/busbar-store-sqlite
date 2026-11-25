@@ -88,7 +88,8 @@ fn whole(token: &serde_json::value::RawValue, value: &serde_json::Value) -> Opti
 
 /// THE SETTINGS BAG RULE (round 31: `open` and `check` convert, on every load path). From 1.5.5 the bag keeps what
 /// store-sqlite v1.0.6 read: `db_path`, and `busy_timeout_ms` when its typed reading is a whole number (clamped to
-/// [`MAX_BUSY_MS`], with a line); 1.6 adds `input_budget_bytes`. Every other key is dropped with one line naming it.
+/// [`MAX_BUSY_MS`], with a line); 1.6 adds `input_budget_bytes`. Every other key is dropped with one line naming it, and
+/// a converted (1.5.x) bag's `input_budget_bytes` under `max_out` is dropped with its line, so it always opens (u1).
 /// A canonical bag answers `canonical: None`, so a second `open` of the returned CONFIG is a fixed point.
 ///
 /// # Errors
@@ -141,7 +142,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             kept.insert(key, value);
         }
     }
-    let budget = match kept.get("input_budget_bytes") {
+    let mut budget = match kept.get("input_budget_bytes") {
         None => usize::MAX,
         Some(v) => v
             .as_u64()
@@ -149,6 +150,18 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             .filter(|n| *n > 0)
             .ok_or_else(|| config("input_budget_bytes must be a positive integer".into()))?,
     };
+    // u1 (designer 1, STORE-ATOMIC-POINTS): a bag `settle` converts is a 1.5.x bag. Its budget under `max_out` is
+    // dropped with its line, so an upgraded config always opens; a current bag keeps what it says and
+    // `budget_floor` refuses it.
+    let max_out = crate::engine::OUT_MAX;
+    if !lines.is_empty() && budget < max_out {
+        kept.remove("input_budget_bytes");
+        lines.push(format!(
+            "Removed input_budget_bytes: {budget} is below this store's max_out {max_out}, so the upgraded bag keeps \
+             no input budget."
+        ));
+        budget = usize::MAX;
+    }
     let canonical = if lines.is_empty() {
         None
     } else {

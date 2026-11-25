@@ -29,8 +29,24 @@
     "input_budget_bytes": {
       "type": "integer",
       "minimum": 1,
-      "description": "Optional host input admission budget in bytes.",
+      "description": "Optional host input admission budget in bytes. A current bag states at least 16777216, this store's max_out (core sizes one commit up to it); a 1.5.x bag's budget below it is dropped on open.",
       "x-busbar-integer-token": "unsigned"
+    }
+  },
+  "if": {
+    "propertyNames": {
+      "enum": [
+        "db_path",
+        "busy_timeout_ms",
+        "input_budget_bytes"
+      ]
+    }
+  },
+  "then": {
+    "properties": {
+      "input_budget_bytes": {
+        "minimum": 16777216
+      }
     }
   },
   "x-busbar-settings-profile": "integer-token-v1"
