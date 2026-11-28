@@ -97,7 +97,7 @@ absolute path (e.g. `/var/lib/busbar/governance.db`, as in the example
 below) in production.
 
 Settings settlement runs during both `check` and `open`. Unknown keys, including the
-obsolete `license_key`, are removed. During `open`, each removal or conversion is
+settings busbar 1.5.5 accepted and never read, are removed. During `open`, each removal or conversion is
 logged at WARN; `open` returns
 the canonical settings bag to core. A typo such as `dbpath` therefore leaves
 `db_path` absent and opens the default file. Empty input and JSON `null` are treated
