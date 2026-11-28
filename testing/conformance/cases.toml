@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Cases for `busbar-plugin-conformance` (format busbar.conformance.cases/1), run in CI against the built
-# `busbar-store-sqlite-plugin` image (kind store). They replace the former busbar-plugin-test conformance.rs.
+# `busbar-store-sqlite-plugin` image (kind store). 
 format = "busbar.conformance.cases/1"
 kind = "store"
 

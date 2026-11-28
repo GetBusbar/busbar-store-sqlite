@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SQLITE STORE for busbar's `kind: store` plugin family, on the MIN-3 SDK (`busbar-plugin-abi`): neutral
+//! THE SQLITE STORE for busbar's `kind: store` plugin family: neutral
 //! read, scan and commit primitives over one local SQLite file. Domain records, arithmetic, claims, credentials and
 //! retention belong to core. `open` is the store's migration (round 31): it settles the settings bag and converts a
 //! busbar 1.5.5 file in place first (MIGRATE-ON-BOOT §5, `migrate.rs`), then opens the native schema; other
