@@ -134,7 +134,6 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
                 None,
                 Some("Removed busy_timeout_ms: busbar 1.5.5 did not read it as a whole number of milliseconds and used its default.".into()),
             ),
-            ("license_key", _) => (None, Some("Removed obsolete license_key; SQLite does not use this setting.".into())),
             _ => (None, Some(format!("Removed {key}: busbar 1.5.5's SQLite store did not use this setting."))),
         };
         lines.extend(line);
