@@ -15,10 +15,10 @@ pub(crate) const PHYSICAL_VERSION: u32 = 3;
 pub(crate) const SLOT_ERA_VERSION: u32 = 2;
 /// The pre-release receipt era.
 pub(crate) const RECEIPT_ERA_VERSION: u32 =
-    busbar_plugin_abi::kinds::store::plumbing::RECEIPT_ERA_VERSION;
+    busbar_plugin_sdk::kinds::store::plumbing::RECEIPT_ERA_VERSION;
 /// The explanation a receipt-era or r7-slot-era dataset is refused with.
 pub(crate) const RECEIPT_ERA_REFUSAL: &str =
-    busbar_plugin_abi::kinds::store::plumbing::RECEIPT_ERA_REFUSAL;
+    busbar_plugin_sdk::kinds::store::plumbing::RECEIPT_ERA_REFUSAL;
 
 /// Records plus per-(writer, slot) rows.
 pub(crate) const DDL: &str = "CREATE TABLE meta(key TEXT PRIMARY KEY NOT NULL,value BLOB NOT NULL) WITHOUT ROWID;

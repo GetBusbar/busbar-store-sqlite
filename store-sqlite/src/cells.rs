@@ -14,7 +14,7 @@
 //! the `f64` bits LE; TEXT and BLOB: the bytes; NULL: none. Values are what the 1.5.5 table holds, cell for
 //! cell; the store converts, clamps and groups nothing.
 
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::store as wire;
 
 /// The R0 table tags (IF §8.1 `R0_*`; SUMMARY's columns are in `migrate.rs`). This store writes no row under the
 /// tags whose column order named plane meaning (1 key, 5 usage, 6 metering): those tables are legacy rows.

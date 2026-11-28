@@ -126,8 +126,8 @@ cargo fmt --all -- --check
 
 ### Dependencies
 
-The runtime SDK is `busbar-plugin-abi`; `busbar-plugin-test` is the dev-only
-safe test host. Both are git dependencies on [busbar](https://github.com/GetBusbar/busbar),
+The runtime SDK is `busbar-plugin-sdk`; there is no busbar dev-dependency (conformance runs in CI from
+`testing/conformance/cases.toml`). It is a git dependency on [busbar](https://github.com/GetBusbar/busbar),
 pinned to the revision in field 1 of `.busbar-ref`. No sibling checkout is needed.
 Third-party dependency tables record their own source revisions in `Cargo.toml`;
 those provenance revisions can differ from the runtime SDK pin. The plugin keeps

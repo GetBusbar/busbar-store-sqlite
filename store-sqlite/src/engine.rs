@@ -15,13 +15,13 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::kinds::store::plumbing::{
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
 };
-use busbar_plugin_abi::records::{record_size, tag, Rec, RecErr, Records, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::records::{record_size, tag, Rec, RecErr, Records, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::store as wire;
 use rusqlite::{params, Connection};
 
 use crate::schema::{self, PHYSICAL_VERSION};

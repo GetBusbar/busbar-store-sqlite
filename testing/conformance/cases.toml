@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: Apache-2.0
+# Cases for `busbar-plugin-conformance` (format busbar.conformance.cases/1), run in CI against the built
+# `busbar-store-sqlite-plugin` image (kind store). They replace the former busbar-plugin-test conformance.rs.
+format = "busbar.conformance.cases/1"
+kind = "store"
+
+[image]
+former_names = ["sqlite", "busbar-store-sqlite-plugin"]
+
+[describe]
+name = "busbar-store-sqlite"
+
+# ---- open / check: settings the store refuses or accepts ----
+
+# B1 (STORE-ATOMIC): `open` refuses an instance input budget below the store's declared `max_out` (16 MiB).
+[[open]]
+name = "open refuses an input budget below max_out (the budget)"
+settings = { db_path = ":memory:", input_budget_bytes = 16777215 }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+text = "16777215"
+
+[[open]]
+name = "open refuses an input budget below max_out (names max_out)"
+settings = { db_path = ":memory:", input_budget_bytes = 16777215 }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+text = "max_out 16777216"
+
+# k1: `check` calls the same budget floor `open` does.
+[[open]]
+name = "check refuses an input budget below max_out (the budget)"
+settings = { db_path = ":memory:", input_budget_bytes = 16777215 }
+call = "check"
+expect = "config"
+code = "R_CONFIG"
+text = "16777215"
+
+[[open]]
+name = "check refuses an input budget below max_out (names max_out)"
+settings = { db_path = ":memory:", input_budget_bytes = 16777215 }
+call = "check"
+expect = "config"
+code = "R_CONFIG"
+text = "max_out 16777216"
+
+[[open]]
+name = "check accepts a budget of max_out"
+settings = { db_path = ":memory:", input_budget_bytes = 16777216 }
+call = "check"
+expect = "ok"
+
+# 2A-sec option B (LICENSE-KEY-B): `/license_key` is no secret position of this image, so a canonical check of a
+# plain license_key is not refused as a secret position.
+[[open]]
+name = "a canonical check of a plain license_key is not refused as a secret position"
+settings = { db_path = "target/conformance/license-key-canonical.db", license_key = "plain-1.5.5-key" }
+call = "check"
+expect = "ok"
+
+# ---- the store suite ----
+
+[[store]]
+name = "the store suite holds for this plugin"
+settings = { db_path = "target/conformance/{instance}.db" }
+
+# The budget is above the commit bound the store declares (`max_out`, 16 MiB); M17's `atomic` case fills it.
+[[store]]
+name = "the store suite holds with an input budget and a short busy timeout"
+settings = { db_path = "target/conformance/{instance}.db", input_budget_bytes = 33554432, busy_timeout_ms = 250 }
+
+[[store]]
+name = "the store suite holds over an in-memory file"
+settings = { db_path = ":memory:" }
+
+# ---- migrate: settings conversion (the data step's own cases are plain unit tests in store-sqlite) ----
+
+[[migrate]]
+name = "a current bag is canonical and a fixed point"
+bag = { busy_timeout_ms = 5000, db_path = "target/conformance/migrate-canonical.db" }
+expect = { settled = {} }
+
+[[migrate]]
+name = "a 1.5.5 bag drops what 1.5.5 never read and clamps the busy timeout"
+bag = { busy_timeout_ms = 2147483647, db_path = "target/conformance/migrate-bag.db", license_key = { env = "OBSOLETE" } }
+expect = { settled = { config = { busy_timeout_ms = 25000, db_path = "target/conformance/migrate-bag.db" } } }
+
+[[migrate]]
+name = "an empty db_path is refused as config"
+bag = '{"db_path":" "}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a zero input budget is refused as config"
+bag = '{"input_budget_bytes":0}'
+expect = { refused = "R_CONFIG" }
+
+# 2A-sec option B: an unstamped 1.5.5 bag's license_key (a reference to an unset variable, or a plain string) opens and
+# is dropped; the case scripts no secret, so a lookup for it would fail the open.
+[[migrate]]
+name = "an unstamped 1.5.5 license_key env reference opens and is dropped"
+bag = { db_path = "target/conformance/migrate-license-env.db", license_key = { env = "OBSOLETE" } }
+expect = { settled = { config = { db_path = "target/conformance/migrate-license-env.db" } } }
+
+[[migrate]]
+name = "an unstamped 1.5.5 plain license_key opens and is dropped"
+bag = { db_path = "target/conformance/migrate-license-plain.db", license_key = "plain-1.5.5-key" }
+expect = { settled = { config = { db_path = "target/conformance/migrate-license-plain.db" } } }
+
+[[migrate]]
+name = "an unstamped 1.5.5 license_key naming an unset variable opens and is dropped"
+bag = { db_path = "target/conformance/migrate-license-unset.db", license_key = { env = "BUSBAR_SQLITE_LICENSE_KEY_NEVER_SET" } }
+expect = { settled = { config = { db_path = "target/conformance/migrate-license-unset.db" } } }
+
+# u1: a 1.5.x bag's budget under max_out is dropped at settle, so the upgraded config opens without it.
+[[migrate]]
+name = "a 1.5.5 bag's budget under max_out is dropped and the bag opens"
+bag = { db_path = "target/conformance/migrate-budget.db", license_key = { env = "OBSOLETE" }, input_budget_bytes = 4096 }
+expect = { settled = { config = { db_path = "target/conformance/migrate-budget.db" } } }

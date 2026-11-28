@@ -8,9 +8,9 @@
 use crate::engine::Engine;
 use crate::schema::PHYSICAL_VERSION;
 use crate::settings::{settle, Settings};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::records::{Rec, Records, Reply, Writer};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::records::{Rec, Records, Reply, Writer};
+use busbar_plugin_sdk::store as wire;
 
 const DATASET: [u8; 16] = [7; 16];
 const ATOMIC: [u8; 16] = [6; 16];
@@ -18,6 +18,9 @@ const AUTHORITY: [u8; 16] = [5; 16];
 const NS: [u8; 16] = [9; 16];
 const OTHER: [u8; 16] = [8; 16];
 const WRITER: [u8; 16] = [2; 16];
+
+#[path = "crash_tests.rs"]
+mod crash_tests;
 
 #[path = "scan_reply_limit_tests.rs"]
 mod scan_reply_limit_tests;
@@ -1354,7 +1357,7 @@ fn a_file_that_is_not_sqlite_fails_with_sqlites_reason_and_is_left_alone() {
     let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
         .err()
         .expect("refused");
-    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_UNAVAILABLE);
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_UNAVAILABLE);
     assert!(fail.text().contains("not a database"), "{}", fail.text());
     assert_eq!(
         std::fs::read(&path).unwrap(),

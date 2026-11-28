@@ -5,7 +5,7 @@
 //! transaction hooks, never a substituted Store verdict or error-string classifier.
 
 use super::*;
-use busbar_plugin_abi::records::{Full, Nested, Pod, U32s};
+use busbar_plugin_sdk::records::{Full, Nested, Pod, U32s};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::limits::Limit;
 use std::sync::atomic::{AtomicUsize, Ordering};
