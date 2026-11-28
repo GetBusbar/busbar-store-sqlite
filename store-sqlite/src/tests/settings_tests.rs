@@ -143,7 +143,7 @@ fn a_canonical_bag_answers_nothing_and_a_bad_kept_setting_is_refused_as_config()
         let fail = settle(bag).expect_err("refused");
         assert_eq!(
             fail.code(),
-            busbar_plugin_abi::fail::refused::R_CONFIG,
+            busbar_plugin_sdk::fail::refused::R_CONFIG,
             "{}",
             String::from_utf8_lossy(bag)
         );
@@ -275,8 +275,8 @@ fn input_budget_bytes_declares_the_unsigned_integer_token_that_settle_reads() {
 /// The data step's leading word chooses the answer class core acts on at open (retry, refuse, report).
 #[test]
 fn each_data_step_word_maps_to_its_answer_class() {
-    use busbar_plugin_abi::fail::{failed, refused};
-    use busbar_plugin_abi::types::Status;
+    use busbar_plugin_sdk::fail::{failed, refused};
+    use busbar_plugin_sdk::types::Status;
     for (text, status, code) in [
         ("LIVE_WRITER: held", Status::REFUSED, refused::R_CONFLICT),
         ("NEWER: format 9", Status::REFUSED, refused::R_VERSION),
@@ -313,7 +313,7 @@ fn check_refuses_the_db_path_spellings_open_refuses() {
         ] {
             assert_eq!(
                 fail.code(),
-                busbar_plugin_abi::fail::refused::R_CONFIG,
+                busbar_plugin_sdk::fail::refused::R_CONFIG,
                 "{path}"
             );
         }
@@ -342,7 +342,7 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
     let below = budget_floor(max_out - 1);
     assert!(below.is_err(), "a budget one byte under max_out is refused");
     let fail = below.expect_err("asserted above");
-    assert_eq!(fail.code(), busbar_plugin_abi::fail::refused::R_CONFIG);
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::refused::R_CONFIG);
     assert_eq!(
         fail.text(),
         "input_budget_bytes 16777215 is below this store's max_out 16777216: core sizes one commit up to \

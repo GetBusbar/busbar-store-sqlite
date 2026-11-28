@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the SQLite store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). Every method hands the
+//! THE KIND IMPL: the SQLite store on the store kind (`busbar_plugin_sdk::Store`, IF §8.1). Every method hands the
 //! request bytes (and, for `commit`, the candidate's fingerprint) to the [`Engine`] and returns what it wrote. The
 //! store never NEEDs and blocks inside its polls by design (fsync, file locks, `busy_timeout` sleeps), so it
 //! declares `F_BLOCKING_FILE` and core runs every entry of it on its store lane.
@@ -10,12 +10,13 @@
 //! (`migrate::run_location`: one marker read when the file is current, nothing written then), asks the recoverable gate
 //! (`h.migrate_admit`) before the first data, DDL or marker write, and only then opens the native file.
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out, Reply, Writer, CEIL_OPEN};
-use busbar_plugin_abi::{store, Store};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{level, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{settled, Full, Out, Reply, Writer, CEIL_OPEN};
+use busbar_plugin_sdk::store::HostExt as _;
+use busbar_plugin_sdk::{store, Store};
 
 use crate::engine::Engine;
 use crate::migrate::{self, Env, Hooks};
@@ -193,4 +194,4 @@ impl Store for SqliteStore {
     }
 }
 
-busbar_plugin_abi::plugin!(Store, SqliteStore, former_names: "sqlite,busbar-store-sqlite-plugin");
+busbar_plugin_sdk::plugin!(Store, SqliteStore, former_names: "sqlite,busbar-store-sqlite-plugin");

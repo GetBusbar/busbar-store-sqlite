@@ -18,10 +18,10 @@ workspace = true
 # header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else; third-party
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk (the MIN-3 SDK) and nothing else; third-party
 # crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # `bundled` compiles SQLite from source so the plugin has no system libsqlite3 dependency at all.
 rusqlite = { workspace = true }
 # `raw_value`: `settle` reads each setting's token as written (the sign of `-0`, which an exact-number parse drops).
@@ -29,8 +29,6 @@ serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
-# The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true, features = ["test-seal"] }
 # Native regression injects a commit failure and counts statements per commit (trace_v2).
 rusqlite = { workspace = true, features = ["hooks", "trace", "limits"] }
 

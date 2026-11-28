@@ -8,7 +8,7 @@
 //! `busbar155_*`, the stub, the marker, COMMIT. A kill before COMMIT leaves the file as it was.
 
 use crate::cells::{self, table, Cell};
-use busbar_plugin_abi::store::IMPORT_NS;
+use busbar_plugin_sdk::store::IMPORT_NS;
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::fmt::Write as _;
@@ -104,9 +104,9 @@ struct Legacy {
 /// The role of each legacy table (DESIGN-REFINE R2): the retired R0 tag its records held in 1.5.5. The store states
 /// which of its own tables held which records; what a column means stays core's.
 const ROLES: [(&str, u8); 3] = [
-    ("keys", busbar_plugin_abi::store::R0_KEY),
-    ("usage_windows", busbar_plugin_abi::store::R0_USAGE),
-    ("usage_metering", busbar_plugin_abi::store::R0_METERING),
+    ("keys", busbar_plugin_sdk::store::R0_KEY),
+    ("usage_windows", busbar_plugin_sdk::store::R0_USAGE),
+    ("usage_metering", busbar_plugin_sdk::store::R0_METERING),
 ];
 
 /// Every table of the 1.5.5 schema, by name (the released v1.0.6 schema the structure check holds the file to).

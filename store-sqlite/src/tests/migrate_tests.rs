@@ -10,7 +10,7 @@
 use crate::cells::{self, table, Cell};
 use crate::migrate::{run, Arm, Env, Hooks, STEPS};
 use crate::schema::RECEIPT_ERA_REFUSAL;
-use busbar_plugin_abi::store::IMPORT_NS;
+use busbar_plugin_sdk::store::IMPORT_NS;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
