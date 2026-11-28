@@ -5,7 +5,7 @@ version = "1.6.0"
 publish.workspace = true   # a first-party plugin crate; shipped linked into busbar or as a signed tarball
 edition.workspace = true
 rust-version.workspace = true
-description = "The SQLite backend for busbar's durable governance store on the MIN-3 SDK: neutral read, scan and commit primitives on rusqlite (bundled)."
+description = "The SQLite backend for busbar's durable governance store: neutral read, scan and commit primitives on rusqlite (bundled)."
 license.workspace = true
 repository.workspace = true
 
@@ -18,7 +18,7 @@ workspace = true
 # header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk (the MIN-3 SDK) and nothing else; third-party
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else; third-party
 # crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
 busbar-plugin-sdk = { workspace = true }

@@ -172,11 +172,7 @@ for the full store config reference.
 
 ## Tests
 
-`cargo test` runs native primitive regressions, bounded historical reader/export tests,
-settings validation, and linked/dropped loader conformance. The loader tests reopen
-the same dataset and independently inspect the physical schema. Build the plugin
-library first with `--features dropped-in`, then set `BUSBAR_PLUGIN_CDYLIB` to the
-built artifact to exercise dropped-in conformance.
+`cargo test` runs native primitive regressions, crash-cut atomicity, bounded historical reader/export tests and settings validation. Loader conformance runs from `testing/conformance/cases.toml` against the built cdylib (CI job `conformance-kind`).
 
 ## License
 
