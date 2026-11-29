@@ -16,12 +16,11 @@
 use std::sync::{Mutex, MutexGuard};
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::kinds::store::plumbing::{
-    self as slot, CommitErr, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
-};
-use busbar_plugin_sdk::records::{record_size, tag, Rec, RecErr, Records, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::store as wire;
+use busbar_plugin_sdk::typed::store::plumbing::{
+    self as slot, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
+};
+use busbar_plugin_sdk::typed::store::{self as wire, room, Bad, Read, Rows, Scan, Values};
 use rusqlite::{params, Connection};
 
 use crate::schema::{self, PHYSICAL_VERSION};
@@ -145,40 +144,10 @@ fn unread(e: schema::Error) -> Fail {
     }
 }
 
-/// The next record, skipping the generic `METRIC` records any request may carry.
-fn next<'a>(recs: &mut Records<'a>) -> Result<Option<Rec<'a>>, Fail> {
-    loop {
-        match recs.next_rec() {
-            None => return Ok(None),
-            Some(Err(e)) => return Err(e.into()),
-            Some(Ok(rec)) if rec.tag == tag::METRIC => {}
-            Some(Ok(rec)) => return Ok(Some(rec)),
-        }
-    }
-}
-
-/// The next record, which must carry `want`.
-fn one<'a>(recs: &mut Records<'a>, want: u16) -> Result<Rec<'a>, Fail> {
-    let rec = next(recs)?.ok_or(RecErr::Truncated)?;
-    if rec.tag == want {
-        Ok(rec)
-    } else {
-        Err(RecErr::Unknown(rec.tag).into())
-    }
-}
-
-/// Nothing may follow.
-fn end(recs: &mut Records<'_>) -> Result<(), Fail> {
-    match next(recs)? {
-        None => Ok(()),
-        Some(rec) => Err(RecErr::Unknown(rec.tag).into()),
-    }
-}
-
 /// Whether the observation satisfies the guard; flags outside the two bounds are a malformed request.
 fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
     if guard.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
-        return Err(RecErr::Size.into());
+        return Err(Bad::Malformed.fail());
     }
     let lower = guard.flags & wire::TIME_NOT_BEFORE == 0 || now >= guard.not_before;
     let upper = guard.flags & wire::TIME_BEFORE == 0 || now < guard.before;
@@ -588,8 +557,8 @@ impl Engine {
         })
     }
 
-    pub(crate) fn admit(&self, request: &[u8]) -> Result<(), Fail> {
-        if request.len() > self.budget {
+    pub(crate) fn admit(&self, size: usize) -> Result<(), Fail> {
+        if size > self.budget {
             return Err(invalid("request exceeds the configured input_budget_bytes"));
         }
         Ok(())
@@ -620,39 +589,19 @@ impl Engine {
         })
     }
 
-    /// `clock`: the authoritative UTC for the dataset, as one CLOCK record.
-    pub(crate) fn clock(&self, dataset: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
-        self.bind(
-            dataset
-                .try_into()
-                .map_err(|_| invalid("a dataset is 16 bytes"))?,
-        )?;
+    /// `clock`: the authoritative UTC for the dataset.
+    pub(crate) fn clock_rec(&self, dataset: [u8; 16]) -> Result<wire::ClockRec, Fail> {
+        self.bind(dataset)?;
         let c = self.guard()?;
-        out.put_pod(
-            wire::tag::CLOCK,
-            &wire::ClockRec {
-                observed_at: Self::now(&c)?,
-                authority: self.authority,
-            },
-        )?;
-        Ok(())
+        Ok(wire::ClockRec {
+            observed_at: Self::now(&c)?,
+            authority: self.authority,
+        })
     }
 
     /// `read`: READ_DONE, then one VALUE per ADDRESS in order (none when the time guard fails).
-    pub(crate) fn read(&self, req: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
-        self.admit(req)?;
-        let mut recs = Records::new(req);
-        let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
-        let mut addresses: Vec<(wire::AddressRec, &[u8])> = Vec::new();
-        while let Some(rec) = next(&mut recs)? {
-            if rec.tag != wire::tag::ADDRESS {
-                return Err(RecErr::Unknown(rec.tag).into());
-            }
-            let address = rec.pod_tail::<wire::AddressRec>()?;
-            addresses.try_reserve(1).map_err(|_| limit())?;
-            addresses.push(address);
-        }
-        self.bind(head.dataset)?;
+    pub(crate) fn read_values(&self, read: &Read<'_>, out: &mut Values) -> Result<(), Fail> {
+        self.bind(read.dataset)?;
         let mut c = self.guard()?;
         let tx = Tx::begin(&mut c, DEFERRED).map_err(db)?;
         let now = Self::now(&tx)?;
@@ -662,54 +611,32 @@ impl Engine {
             observed_at: now,
             authority: self.authority,
         };
-        if !permits(&head.guard, now)? {
-            out.put_pod(wire::tag::READ_DONE, &done(wire::READ_TIME_GUARD_FAILED))?;
+        if !permits(&read.guard, now)? {
+            out.done(&done(wire::READ_TIME_GUARD_FAILED))?;
             return Ok(());
         }
-        out.put_pod(wire::tag::READ_DONE, &done(wire::READ_VALUES))?;
-        if addresses.is_empty() {
+        out.done(&done(wire::READ_VALUES))?;
+        if read.count() == 0 {
             return Ok(());
         }
         let mut statement = tx.prepare_cached(GET).map_err(db)?;
-        for (address, key) in addresses {
-            with_value(&mut statement, address.namespace, key, |value| {
-                match value {
-                    Some(value) => out.put_pod_tail(
-                        wire::tag::VALUE,
-                        &wire::ValueRec { found: 1, _r: 0 },
-                        value,
-                    )?,
-                    None => out.put_pod(wire::tag::VALUE, &wire::ValueRec { found: 0, _r: 0 })?,
-                }
-                Ok(())
-            })?;
+        for (namespace, key) in read.addresses() {
+            with_value(&mut statement, namespace, key, |value| out.value(value))?;
         }
         Ok(())
     }
 
     /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain.
-    pub(crate) fn scan(&self, req: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
-        self.admit(req)?;
-        let mut recs = Records::new(req);
-        let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
-        let prefix = one(&mut recs, wire::tag::SCAN_PREFIX)?.body;
-        let after = if head.flags & wire::SCAN_FLAG_AFTER != 0 {
-            Some(one(&mut recs, wire::tag::SCAN_AFTER)?.body)
-        } else {
-            None
-        };
-        end(&mut recs)?;
-        if head.flags
-            & !(wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_GENERATION | wire::SCAN_FLAG_ALLOW_CHANGE)
-            != 0
-        {
-            return Err(RecErr::Size.into());
+    pub(crate) fn scan_rows(&self, scan: &Scan<'_>, out: &mut Rows) -> Result<(), Fail> {
+        // A flag no scan defines is a malformed request, judged before the dataset is bound.
+        if scan.unknown_flags {
+            return Err(Bad::Malformed.fail());
         }
-        self.bind(head.dataset)?;
-        let allow_change = head.flags & wire::SCAN_FLAG_ALLOW_CHANGE != 0;
-        let pinned = head.flags & wire::SCAN_FLAG_GENERATION != 0;
-        let max_rows = usize::try_from(head.max_rows).unwrap_or(usize::MAX);
-        let max_bytes = usize::try_from(head.max_bytes).unwrap_or(usize::MAX);
+        self.bind(scan.dataset)?;
+        let (prefix, after) = (scan.prefix, scan.after);
+        let (allow_change, pinned) = (scan.allow_change, scan.pinned);
+        let max_rows = usize::try_from(scan.max_rows).unwrap_or(usize::MAX);
+        let max_bytes = usize::try_from(scan.max_bytes).unwrap_or(usize::MAX);
         if max_rows == 0 || max_bytes == 0 || (!allow_change && after.is_some() && !pinned) {
             return Err(invalid(
                 "a scan needs a nonzero page and, when continued, the generation it started at",
@@ -717,18 +644,15 @@ impl Engine {
         }
         let mut c = self.guard()?;
         let tx = Tx::begin(&mut c, DEFERRED).map_err(db)?;
-        let g = generation(&tx, head.namespace)?;
-        if !allow_change && pinned && head.generation != g {
+        let g = generation(&tx, scan.namespace)?;
+        if !allow_change && pinned && scan.generation != g {
             drop(tx);
             drop(c);
-            out.put_pod(
-                wire::tag::SCAN_DONE,
-                &wire::ScanDone {
-                    code: wire::SCAN_STALE,
-                    continuation: wire::SCAN_EXHAUSTED,
-                    generation: g,
-                },
-            )?;
+            out.done(&wire::ScanDone {
+                code: wire::SCAN_STALE,
+                continuation: wire::SCAN_EXHAUSTED,
+                generation: g,
+            })?;
             return Ok(());
         }
         let (bound, statement) = match after {
@@ -737,12 +661,12 @@ impl Engine {
         };
         let mut stmt = tx.prepare_cached(statement).map_err(db)?;
         let mut cursor = stmt
-            .query(params![head.namespace.as_slice(), bound])
+            .query(params![scan.namespace.as_slice(), bound])
             .map_err(db)?;
         // SCAN_DONE precedes the rows, so stage each key and value together as the ROW tail.
         let mut rows: Vec<(u32, SecureVec)> = Vec::new();
         let mut used = 0usize;
-        let mut encoded = record_size(std::mem::size_of::<wire::ScanDone>()).ok_or_else(limit)?;
+        let mut encoded = room(std::mem::size_of::<wire::ScanDone>());
         let mut more = false;
         while let Some(row) = cursor.next().map_err(db)? {
             let key = row
@@ -761,8 +685,7 @@ impl Engine {
             let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
             let row_size = size
                 .checked_add(std::mem::size_of::<wire::RowRec>())
-                .and_then(record_size)
-                .unwrap_or(usize::MAX);
+                .map_or(usize::MAX, room);
             if rows.len() == max_rows || size > max_bytes - used || row_size > OUT_MAX - encoded {
                 more = true;
                 break;
@@ -780,11 +703,10 @@ impl Engine {
         // for NEXT, rolling back the last staged row if its cursor would overflow.
         if more {
             while let Some((key_len, tail)) = rows.last() {
-                if record_size(*key_len as usize).is_some_and(|n| n <= OUT_MAX - encoded) {
+                if room(*key_len as usize) <= OUT_MAX - encoded {
                     break;
                 }
-                encoded -= record_size(std::mem::size_of::<wire::RowRec>() + tail.len())
-                    .ok_or_else(limit)?;
+                encoded -= room(std::mem::size_of::<wire::RowRec>() + tail.len());
                 rows.pop();
             }
         }
@@ -799,23 +721,21 @@ impl Engine {
                 "one row is larger than the scan's max_bytes or encoded reply limit, so no page can hold it",
             ));
         }
-        out.put_pod(
-            wire::tag::SCAN_DONE,
-            &wire::ScanDone {
-                code: wire::SCAN_PAGE,
-                continuation: if more {
-                    wire::SCAN_CONTINUE
-                } else {
-                    wire::SCAN_EXHAUSTED
-                },
-                generation: g,
+        out.done(&wire::ScanDone {
+            code: wire::SCAN_PAGE,
+            continuation: if more {
+                wire::SCAN_CONTINUE
+            } else {
+                wire::SCAN_EXHAUSTED
             },
-        )?;
+            generation: g,
+        })?;
         let count = rows.len();
         for (i, (key_len, tail)) in rows.into_iter().enumerate() {
-            out.put_pod_tail(wire::tag::ROW, &wire::RowRec { key_len, _r: 0 }, &tail)?;
+            let (key, value) = tail.split_at(key_len as usize);
+            out.row(key, value)?;
             if more && i + 1 == count {
-                out.put(wire::tag::NEXT, &tail[..key_len as usize])?;
+                out.next(key)?;
             }
         }
         Ok(())
@@ -823,18 +743,11 @@ impl Engine {
 
     /// `commit`: STORE-TRANSACTIONS §2.5 M1, one IMMEDIATE transaction. `fp` is the candidate's fingerprint (the
     /// digest of the request bytes); the store's UTC is SQLite's own.
-    pub(crate) fn commit(
+    pub(crate) fn commit_candidate(
         &self,
-        req: &[u8],
+        c: &slot::Commit<'_>,
         fp: [u8; 32],
-        out: &mut impl Writer,
-    ) -> Result<(), Fail> {
-        self.admit(req)?;
-        let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
-            slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
-            slot::PrepareErr::Allocation => limit(),
-            slot::PrepareErr::Commit(CommitErr::Refused) => invalid("a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0"),
-        })?;
+    ) -> Result<wire::Committed, Fail> {
         // BEGIN IMMEDIATE locks the entire database. Only mutated namespaces need a
         // per-namespace entry, to advance each generation once after the verdict checks.
         let mutated_namespaces = slot::try_prelude_order(
@@ -864,17 +777,14 @@ impl Engine {
             match slot::judge(row.as_ref(), seq, &fp) {
                 Judgement::Fresh => {}
                 Judgement::Stale => {
-                    out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_STALE))?;
-                    return Ok(());
+                    return Ok(answer(wire::COMMIT_STALE));
                 }
                 Judgement::OpIdConflict => {
-                    out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_OPID_CONFLICT))?;
-                    return Ok(());
+                    return Ok(answer(wire::COMMIT_OPID_CONFLICT));
                 }
                 Judgement::Replay => {
                     let row = row.ok_or_else(corrupt)?;
-                    out.put_pod(wire::tag::COMMITTED, &row.replay(self.authority))?;
-                    return Ok(());
+                    return Ok(row.replay(self.authority));
                 }
             }
         }
@@ -883,17 +793,11 @@ impl Engine {
             let held = match holds(&tx, fence) {
                 Ok(held) => held,
                 Err(error) => {
-                    return finish_candidate_error(
-                        tx,
-                        error,
-                        answer(wire::COMMIT_CAPACITY_REFUSED),
-                        out,
-                    )
+                    return finish_candidate_error(tx, error, answer(wire::COMMIT_CAPACITY_REFUSED))
                 }
             };
             if !held {
-                out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_FENCED))?;
-                return Ok(());
+                return Ok(answer(wire::COMMIT_FENCED));
             }
         }
         // Step 4: the time guard, then the predicates, are the verdict. Every evaluated verdict is recorded.
@@ -911,7 +815,6 @@ impl Engine {
                             tx,
                             error,
                             answer(wire::COMMIT_CAPACITY_REFUSED),
-                            out,
                         )
                     }
                 };
@@ -934,8 +837,7 @@ impl Engine {
                 tx.commit().map_err(db)?;
                 cut.at()?;
             }
-            out.put_pod(wire::tag::COMMITTED, &answer(verdict.code()))?;
-            return Ok(());
+            return Ok(answer(verdict.code()));
         }
         // Step 5: every namespace's next generation, checked before any effect.
         let mut advances = Vec::new();
@@ -958,12 +860,7 @@ impl Engine {
             match apply(&tx, m) {
                 Ok(()) => {}
                 Err(error) => {
-                    return finish_candidate_error(
-                        tx,
-                        error,
-                        answer(wire::COMMIT_CAPACITY_REFUSED),
-                        out,
-                    )
+                    return finish_candidate_error(tx, error, answer(wire::COMMIT_CAPACITY_REFUSED))
                 }
             }
         }
@@ -975,8 +872,7 @@ impl Engine {
         // A COMMIT error can be ambiguous. Never turn it into a false refusal: it is FAILED, and core reads back.
         tx.commit().map_err(db)?;
         cut.at()?;
-        out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_APPLIED))?;
-        Ok(())
+        Ok(answer(wire::COMMIT_APPLIED))
     }
 }
 
@@ -1014,13 +910,11 @@ fn finish_candidate_error(
     tx: Tx<'_>,
     error: CandidateError,
     answer: wire::Committed,
-    out: &mut impl Writer,
-) -> Result<(), Fail> {
+) -> Result<wire::Committed, Fail> {
     match error {
         CandidateError::Native(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) => {
             tx.rollback()?;
-            out.put_pod(wire::tag::COMMITTED, &answer)?;
-            Ok(())
+            Ok(answer)
         }
         CandidateError::Native(e) => Err(db(e)),
         CandidateError::Other(e) => Err(e),
