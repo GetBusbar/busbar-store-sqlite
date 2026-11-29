@@ -778,16 +778,18 @@ impl Engine {
         }
         // A final row needs no cursor. Once a following row is observed, make room
         // for NEXT, rolling back the last staged row if its cursor would overflow.
-        while more {
-            let Some((key_len, tail)) = rows.last() else {
-                break;
-            };
-            if record_size(*key_len as usize).is_some_and(|n| n <= OUT_MAX - encoded) {
-                break;
+        if more {
+            loop {
+                let Some((key_len, tail)) = rows.last() else {
+                    break;
+                };
+                if record_size(*key_len as usize).is_some_and(|n| n <= OUT_MAX - encoded) {
+                    break;
+                }
+                encoded -= record_size(std::mem::size_of::<wire::RowRec>() + tail.len())
+                    .ok_or_else(limit)?;
+                rows.pop();
             }
-            encoded -=
-                record_size(std::mem::size_of::<wire::RowRec>() + tail.len()).ok_or_else(limit)?;
-            rows.pop();
         }
         // The staged rows and generation now own the entire page. Other operations can use
         // the connection while the reply is written and each secure row buffer is wiped.
