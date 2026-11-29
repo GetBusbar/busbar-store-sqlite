@@ -27,6 +27,11 @@ rusqlite = { workspace = true }
 # `raw_value`: `settle` reads each setting's token as written (the sign of `-0`, which an exact-number parse drops).
 serde_json = { workspace = true, features = ["raw_value"] }
 
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side.
+golden = ["busbar-plugin-sdk/host"]
+
 [dev-dependencies]
 jsonschema = { workspace = true }
 # Native regression injects a commit failure and counts statements per commit (trace_v2).
