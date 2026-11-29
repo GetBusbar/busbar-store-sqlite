@@ -33,5 +33,9 @@ busbar-plugin-sdk = { workspace = true }
 # The linked store logic opens the SQLite database file (rule S10: file access is by declared need).
 needs = ["filesystem"]
 
+[dev-dependencies]
+# The wire golden recorder (tests/golden) drives the linked image through its real entries over the host side.
+busbar-store-sqlite = { path = "../store-sqlite", features = ["golden"] }
+
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_PLUGIN_CDYLIB"]
