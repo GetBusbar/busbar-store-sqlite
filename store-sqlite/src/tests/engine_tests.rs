@@ -844,13 +844,19 @@ fn a_continued_scan_whose_generation_moved_is_stale_unless_it_allows_change() {
     assert_eq!(stale.generation, page.generation + 1);
     // A continuation with a cursor but no generation, and a zero page, are refused.
     assert!(is_invalid(
-        &try_scan(&e, NS, b"", Some(b"a"), None, 10, u64::MAX).expect_err("refused")
+        &try_scan(&e, NS, b"", Some(b"a"), None, 10, u64::MAX)
+            .err()
+            .expect("refused")
     ));
     assert!(is_invalid(
-        &try_scan(&e, NS, b"", None, None, 0, u64::MAX).expect_err("refused")
+        &try_scan(&e, NS, b"", None, None, 0, u64::MAX)
+            .err()
+            .expect("refused")
     ));
     assert!(is_invalid(
-        &try_scan(&e, NS, b"", None, None, 10, 0).expect_err("refused")
+        &try_scan(&e, NS, b"", None, None, 10, 0)
+            .err()
+            .expect("refused")
     ));
     // ALLOW_CHANGE continues past a moved generation, even when the request also names the generation it began at.
     let mut w = Reply::new();
@@ -1003,7 +1009,9 @@ fn the_byte_budget_never_gives_a_false_exhaustion_or_an_oversized_page() {
     );
     // One row larger than the whole budget: nothing can be paged, so the scan is refused, not "exhausted".
     assert!(is_invalid(
-        &try_scan(&e, NS, b"", None, None, 10, 3).expect_err("refused")
+        &try_scan(&e, NS, b"", None, None, 10, 3)
+            .err()
+            .expect("refused")
     ));
 }
 
@@ -1292,8 +1300,9 @@ fn a_file_that_is_not_this_builds_schema_is_refused_and_left_alone() {
         c.execute_batch("CREATE TABLE unrelated(x)").unwrap();
     }
     let before = std::fs::read(&path).unwrap();
-    let fail =
-        Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect_err("refused");
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .err()
+        .expect("refused");
     assert_eq!(fail.code(), refused::R_VERSION);
     assert!(fail.text().starts_with("UNKNOWN"));
     assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
@@ -1310,8 +1319,9 @@ fn a_native_file_with_a_mistyped_meta_value_is_refused_as_unknown() {
         c.execute("UPDATE meta SET value=1 WHERE key='empty_origin'", [])
             .unwrap();
     }
-    let fail =
-        Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect_err("refused");
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .err()
+        .expect("refused");
     assert_eq!(fail.code(), refused::R_VERSION, "{}", fail.text());
     assert!(fail.text().starts_with("UNKNOWN"), "{}", fail.text());
 }
@@ -1327,8 +1337,9 @@ fn a_native_file_with_a_short_identity_is_refused_as_unknown() {
         c.execute("UPDATE meta SET value=x'0102' WHERE key='dataset'", [])
             .unwrap();
     }
-    let fail =
-        Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect_err("refused");
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .err()
+        .expect("refused");
     assert_eq!(fail.code(), refused::R_VERSION, "{}", fail.text());
     assert!(fail.text().starts_with("UNKNOWN"), "{}", fail.text());
 }
@@ -1339,8 +1350,9 @@ fn a_file_that_is_not_sqlite_fails_with_sqlites_reason_and_is_left_alone() {
     let scratch = Scratch::new("not-sqlite");
     let path = scratch.0.join("native.db");
     std::fs::write(&path, [b'x'; 4096]).unwrap();
-    let fail =
-        Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect_err("refused");
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .err()
+        .expect("refused");
     assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_UNAVAILABLE);
     assert!(fail.text().contains("not a database"), "{}", fail.text());
     assert_eq!(
