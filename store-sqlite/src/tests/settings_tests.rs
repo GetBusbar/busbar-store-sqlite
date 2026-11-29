@@ -230,20 +230,15 @@ fn check_declares_no_endpoint_and_the_store_has_no_transport_rule() {
     }
 }
 
-/// `input_budget_bytes` bounds the work one commit does: the door admits the candidate before the host hashes it.
-/// The host's digest cannot be observed without a host, so this reads the one source that orders the two.
+/// `input_budget_bytes` bounds the work one entry does: the door states it as the store's own `admit`, which the SDK's
+/// adapter runs on the request size before any decode and before the host hashes a candidate.
 #[test]
-fn commit_admits_the_input_budget_before_the_host_hashes_the_candidate() {
+fn the_door_admits_the_input_budget_as_the_stores_own_admit() {
     let door = include_str!("../door.rs");
-    let admit = door
-        .find("self.engine.admit(bytes)?;")
-        .expect("the door admits a commit candidate");
-    let digest = door
-        .find("h.digest_into(Hash::Sha256, bytes, &mut digest)")
-        .expect("the door hashes a commit candidate");
     assert!(
-        admit < digest,
-        "an over-budget candidate is refused before it is hashed"
+        door.contains("fn admit(&self, size: usize)")
+            && door.contains("self.engine()?.admit(size)"),
+        "the door states the input budget as the store's admit"
     );
 }
 

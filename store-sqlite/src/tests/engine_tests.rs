@@ -21,6 +21,8 @@ const WRITER: [u8; 16] = [2; 16];
 
 #[path = "crash_tests.rs"]
 mod crash_tests;
+#[path = "engine_shim.rs"]
+mod engine_shim;
 
 #[path = "scan_reply_limit_tests.rs"]
 mod scan_reply_limit_tests;
