@@ -6,8 +6,6 @@
 //! deterministic host, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`.
 //! Equal transcripts are identical wire bytes.
 
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 
 use busbar_plugin_sdk::ffi::header::OPEN_DRY_RUN;
