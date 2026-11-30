@@ -328,7 +328,7 @@ fn the_wire_is_the_recorded_golden() {
     );
     let wire = redact(&wire);
     assert!(
-        wire == include_str!("wire_golden.txt"),
+        wire == std::hint::black_box(include_str!("wire_golden.txt")),
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
 }
