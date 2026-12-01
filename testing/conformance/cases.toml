@@ -67,7 +67,7 @@ expect = "ok"
 # ---- the store suite ----
 
 # Each store case gets its own empty file under {dir}, the runner's fresh per-case scratch directory (engine 407f4613
-# busbar-plugin-conformance scenario.rs: only {dir}, {file:<name>}, {canary} and {env:...} are substituted). A literal
+# busbar-plugin-conformance scenario.rs: only {dir}, {file:<name>}, {canary} and the env form are substituted). A literal
 # path such as target/conformance/{instance}.db is shared: the first case initializes it, and the next case's
 # bootstrap then finds a non-empty dataset ("an empty dataset accepts its initialization").
 
