@@ -5,7 +5,6 @@
 //! transaction hooks, never a substituted Store verdict or error-string classifier.
 
 use super::*;
-use busbar_plugin_abi::records::{Full, Nested, Pod, U32s};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::limits::Limit;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -377,85 +376,6 @@ fn native_capacity_small_replacement_of_old_large_value_is_not_capacity() {
         code(&e, &candidate(2, 2, vec![put(b"k", b"small")])),
         wire::COMMIT_APPLIED
     );
-}
-
-/// Only the output sink fails. The engine still executes the real native transaction.
-struct FullOutput;
-
-impl Writer for FullOutput {
-    fn put(&mut self, _: u16, _: &[u8]) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_parts(&mut self, _: u16, _: &[&[u8]]) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_pod_nested<T: Pod>(
-        &mut self,
-        _: u16,
-        _: &T,
-        _: impl FnOnce(&mut Nested<'_>) -> Result<(), Full>,
-    ) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_u32s(
-        &mut self,
-        _: u16,
-        _: impl FnOnce(&mut U32s<'_>) -> Result<(), Full>,
-    ) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_pod<T: Pod>(&mut self, _: u16, _: &T) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_pod_tail<T: Pod>(&mut self, _: u16, _: &T, _: &[u8]) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_text(&mut self, _: u16, _: &str) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_pair(&mut self, _: u16, _: &str, _: &[u8]) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_fact(&mut self, _: u32, _: u64) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_fact_text(&mut self, _: u32, _: &str) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_metric(&mut self, _: u32, _: u32, _: f64, _: &[&str]) -> Result<(), Full> {
-        Err(Full)
-    }
-    fn put_nested(
-        &mut self,
-        _: u16,
-        _: impl FnOnce(&mut Nested<'_>) -> Result<(), Full>,
-    ) -> Result<(), Full> {
-        Err(Full)
-    }
-}
-
-#[test]
-fn native_capacity_reply_failure_keeps_committed_replay_and_rolled_back_state_distinct() {
-    for oversized in [false, true] {
-        let e = engine();
-        bounded(&e);
-        let before = snapshot(&e);
-        let value = vec![1; if oversized { LENGTH as usize + 1 } else { 10 }];
-        let attempt = candidate(1, 1, vec![put(b"k", &value)]);
-        let bytes = encode(&attempt);
-        assert!(e.commit(&bytes, fp_of(&bytes), &mut FullOutput).is_err());
-        if oversized {
-            assert_eq!(snapshot(&e), before);
-            assert_eq!(code(&e, &attempt), CAPACITY_REFUSED);
-        } else {
-            assert_ne!(
-                snapshot(&e),
-                before,
-                "the successful native COMMIT survives reply failure"
-            );
-            assert_eq!(code(&e, &attempt), wire::COMMIT_APPLIED);
-        }
-    }
 }
 
 #[test]

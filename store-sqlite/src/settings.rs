@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 
 /// The operator's settings, parsed and nothing more: validation runs this alone, before any database is opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +23,7 @@ impl Settings {
                     config("db_path names an unsupported SQLite location".into())
                 }
                 _ => Fail::failed_because(
-                    busbar_plugin_abi::fail::failed::F_UNAVAILABLE,
+                    busbar_plugin_sdk::fail::failed::F_UNAVAILABLE,
                     "db_path names a file or directory that could not be resolved",
                 ),
             }
@@ -134,7 +134,6 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
                 None,
                 Some("Removed busy_timeout_ms: busbar 1.5.5 did not read it as a whole number of milliseconds and used its default.".into()),
             ),
-            ("license_key", _) => (None, Some("Removed obsolete license_key; SQLite does not use this setting.".into())),
             _ => (None, Some(format!("Removed {key}: busbar 1.5.5's SQLite store did not use this setting."))),
         };
         lines.extend(line);

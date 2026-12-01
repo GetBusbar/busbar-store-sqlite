@@ -51,7 +51,7 @@ fn observation_pins_the_deferred_wal_snapshot() {
 /// `TimeGuard`), pinned at the boundary second with a fixed observation.
 #[test]
 fn the_time_guard_bounds_are_inclusive_below_and_exclusive_above() {
-    use busbar_plugin_abi::store as wire;
+    use busbar_plugin_sdk::store as wire;
     let guard = |flags, not_before, before| wire::TimeGuard {
         flags,
         _r: 0,

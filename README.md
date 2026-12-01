@@ -97,7 +97,7 @@ absolute path (e.g. `/var/lib/busbar/governance.db`, as in the example
 below) in production.
 
 Settings settlement runs during both `check` and `open`. Unknown keys, including the
-obsolete `license_key`, are removed. During `open`, each removal or conversion is
+settings busbar 1.5.5 accepted and never read, are removed. During `open`, each removal or conversion is
 logged at WARN; `open` returns
 the canonical settings bag to core. A typo such as `dbpath` therefore leaves
 `db_path` absent and opens the default file. Empty input and JSON `null` are treated
@@ -126,8 +126,8 @@ cargo fmt --all -- --check
 
 ### Dependencies
 
-The runtime SDK is `busbar-plugin-abi`; `busbar-plugin-test` is the dev-only
-safe test host. Both are git dependencies on [busbar](https://github.com/GetBusbar/busbar),
+The runtime SDK is `busbar-plugin-sdk`; there is no busbar dev-dependency (conformance runs in CI from
+`testing/conformance/cases.toml`). It is a git dependency on [busbar](https://github.com/GetBusbar/busbar),
 pinned to the revision in field 1 of `.busbar-ref`. No sibling checkout is needed.
 Third-party dependency tables record their own source revisions in `Cargo.toml`;
 those provenance revisions can differ from the runtime SDK pin. The plugin keeps
@@ -172,11 +172,7 @@ for the full store config reference.
 
 ## Tests
 
-`cargo test` runs native primitive regressions, bounded historical reader/export tests,
-settings validation, and linked/dropped loader conformance. The loader tests reopen
-the same dataset and independently inspect the physical schema. Build the plugin
-library first with `--features dropped-in`, then set `BUSBAR_PLUGIN_CDYLIB` to the
-built artifact to exercise dropped-in conformance.
+`cargo test` runs native primitive regressions, crash-cut atomicity, bounded historical reader/export tests and settings validation. Loader conformance runs from `testing/conformance/cases.toml` against the built cdylib (CI job `conformance-kind`).
 
 ## License
 
