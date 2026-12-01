@@ -66,14 +66,19 @@ expect = "ok"
 
 # ---- the store suite ----
 
+# Each store case gets its own empty file under {dir}, the runner's fresh per-case scratch directory (engine 407f4613
+# busbar-plugin-conformance scenario.rs: only {dir}, {file:<name>}, {canary} and {env:...} are substituted). A literal
+# path such as target/conformance/{instance}.db is shared: the first case initializes it, and the next case's
+# bootstrap then finds a non-empty dataset ("an empty dataset accepts its initialization").
+
 [[store]]
 name = "the store suite holds for this plugin"
-settings = { db_path = "target/conformance/{instance}.db" }
+settings = { db_path = "{dir}/store.db" }
 
 # The budget is above the commit bound the store declares (`max_out`, 16 MiB); M17's `atomic` case fills it.
 [[store]]
 name = "the store suite holds with an input budget and a short busy timeout"
-settings = { db_path = "target/conformance/{instance}.db", input_budget_bytes = 33554432, busy_timeout_ms = 250 }
+settings = { db_path = "{dir}/store.db", input_budget_bytes = 33554432, busy_timeout_ms = 250 }
 
 [[store]]
 name = "the store suite holds over an in-memory file"
