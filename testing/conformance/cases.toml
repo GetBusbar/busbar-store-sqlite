@@ -66,19 +66,21 @@ expect = "ok"
 
 # ---- the store suite ----
 
-# Each store case gets its own empty file under {dir}, the runner's fresh per-case scratch directory (engine 407f4613
-# busbar-plugin-conformance scenario.rs: only {dir}, {file:<name>}, {canary} and the env form are substituted). A literal
-# path such as target/conformance/{instance}.db is shared: the first case initializes it, and the next case's
-# bootstrap then finds a non-empty dataset ("an empty dataset accepts its initialization").
+# Every database is empty when it opens. {dir} is the runner's fresh scratch directory for each case
+# (busbar-plugin-conformance scenario.rs), so suite.0 and suite.1 never share a file. {instance} is the suite's own
+# token: busbar-plugin-test suites/store.rs config_for replaces it with each suite instance's name (store-info,
+# store-8.2, ...) before every open, because "every case runs on its own instance, so the config must open an
+# empty dataset on every open". A fixed file name under {dir} is shared by all of a case's instances: the first one
+# initializes it, and the next one's self-fenced Initialize is not Applied (contract conformance.rs:318).
 
 [[store]]
 name = "the store suite holds for this plugin"
-settings = { db_path = "{dir}/store.db" }
+settings = { db_path = "{dir}/{instance}.db" }
 
 # The budget is above the commit bound the store declares (`max_out`, 16 MiB); M17's `atomic` case fills it.
 [[store]]
 name = "the store suite holds with an input budget and a short busy timeout"
-settings = { db_path = "{dir}/store.db", input_budget_bytes = 33554432, busy_timeout_ms = 250 }
+settings = { db_path = "{dir}/{instance}.db", input_budget_bytes = 33554432, busy_timeout_ms = 250 }
 
 [[store]]
 name = "the store suite holds over an in-memory file"
