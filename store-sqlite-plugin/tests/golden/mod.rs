@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Wire golden transcript recorder over a deterministic host (`<label> <status> <hex>` per crossing).
+
+use std::fmt::Write as _;
+
+use busbar_plugin_sdk::ffi::header::OPEN_DRY_RUN;
+use busbar_plugin_sdk::ffi::host::{ChainBufs, OpenAnswer, OutLease, Resumed, Started};
+use busbar_plugin_sdk::ffi::image::Admitted;
+use busbar_plugin_sdk::ffi::LinkedPlugin;
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::host_side::entry;
+use busbar_plugin_sdk::host_side::watch::{ENTRY_CLOSE, ENTRY_DESCRIBE, ENTRY_OPEN, ENTRY_RESUME};
+use busbar_plugin_sdk::types::{Call, Status};
+
+const MAX_OUT: usize = 16 << 20;
+
+// Thread entry owner slot required by `entry::guard_fixed` so host `random`/`crypto` serve the call.
+const SLOT: u32 = 1;
+
+fn method(slot: usize) -> u8 {
+    u8::try_from(slot).expect("a method slot below 56")
+}
+
+fn cross(
+    log: &mut String,
+    label: &str,
+    entry_index: u8,
+    f: impl FnOnce(&mut OutLease) -> Status,
+) -> Vec<u8> {
+    let mut block = vec![0; MAX_OUT];
+    let (status, bytes) = entry::guard_fixed(SLOT, entry_index, &mut block, |lease| {
+        let status = f(lease);
+        (status, lease.with_answer(<[u8]>::to_vec))
+    })
+    .expect("the entry guard ran");
+    let _ = write!(log, "{label} {} ", status.0);
+    for b in &recorded(label, &bytes) {
+        let _ = write!(log, "{b:02x}");
+    }
+    log.push('\n');
+    bytes
+}
+
+fn release<T>(entry_index: u8, handle: T) {
+    let _ = entry::guard_fixed(SLOT, entry_index, &mut [], |_| drop(handle));
+}
+
+// Zero the `open` INSTANCE record body (a per-run heap pointer) so transcripts are deterministic.
+fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
+    let mut bytes = answer.to_vec();
+    if label != "open" && !label.starts_with("open.") {
+        return bytes;
+    }
+    let mut at = 0;
+    while let Some((rec_tag, len)) = record_head(&bytes, at) {
+        let body = at + 8;
+        if rec_tag == busbar_plugin_sdk::records::tag::INSTANCE && len == 8 {
+            if let Some(inst) = bytes.get_mut(body..body + 8) {
+                inst.fill(0);
+            }
+        }
+        at = body + len.next_multiple_of(8);
+    }
+    bytes
+}
+
+fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
+    let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+    let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
+    Some((rec_tag, usize::try_from(len).ok()?))
+}
+pub mod det {
+    use std::cell::Cell;
+
+    use busbar_plugin_sdk::ffi::{Ctx, HostFns};
+    use busbar_plugin_sdk::host::{alg, Host};
+    use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
+
+    // 2026-01-01T00:00:00Z in nanoseconds.
+    const NOW_NS: u64 = 1_767_225_600_000_000_000;
+
+    std::thread_local! {
+        static DRAWS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        DRAWS.set(0);
+    }
+
+    fn mix(alg: u32, key: &[u8], data: &[u8], out: &mut [u8]) {
+        for (lane, chunk) in out.chunks_mut(8).enumerate() {
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ lane as u64;
+            for byte in alg
+                .to_le_bytes()
+                .iter()
+                .chain(key)
+                .chain(&[0xff])
+                .chain(data)
+            {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            chunk.copy_from_slice(&hash.to_le_bytes()[..chunk.len()]);
+        }
+    }
+
+    fn out_len(number: u32) -> usize {
+        match number {
+            alg::SHA1 | alg::HMAC_SHA1 => 20,
+            alg::SHA384 | alg::HMAC_SHA384 => 48,
+            alg::SHA512 | alg::HMAC_SHA512 => 64,
+            _ => 32,
+        }
+    }
+
+    pub fn draw(n: u64) -> [u8; 16] {
+        let mut out = [0; 16];
+        mix(0, &n.to_le_bytes(), b"random", &mut out);
+        out
+    }
+
+    pub struct Det;
+
+    impl HostCrypto for Det {
+        fn crypto(r: &Req<'_>) -> CryptoOut {
+            CryptoOut::written(out_len(r.alg), |out| {
+                mix(r.alg, r.key, r.data, out);
+                Ok(())
+            })
+        }
+        fn random(out: &mut [u8]) -> Result<(), u32> {
+            let draw = DRAWS.get() + 1;
+            DRAWS.set(draw);
+            mix(0, &draw.to_le_bytes(), b"random", out);
+            Ok(())
+        }
+        fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32], u32> {
+            let mut out = [0; 32];
+            mix(alg::HMAC_SHA256, key, &parts.concat(), &mut out);
+            Ok(out)
+        }
+        fn digest_stream(_: u32) -> Result<Box<dyn StreamDigest>, u32> {
+            Err(1)
+        }
+    }
+
+    extern "C" fn now(_: Ctx<'_>) -> u64 {
+        NOW_NS
+    }
+
+    const BASE: Host = host::<Det>();
+
+    pub(super) static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: Some(now),
+            mono: Some(now),
+            random: BASE.fns().random,
+            crypto: BASE.fns().crypto,
+            log: BASE.fns().log,
+            log_level: BASE.fns().log_level,
+            grow: BASE.fns().grow,
+            deployment: BASE.fns().deployment,
+            service: BASE.fns().service,
+        },
+    );
+}
+
+#[derive(Clone, Copy)]
+pub enum StoreOp<'a> {
+    Read(&'a [u8]),
+    Scan(&'a [u8]),
+    Commit(&'a [u8]),
+    Clock(&'a [u8]),
+}
+
+pub fn store(
+    plugin: &'static LinkedPlugin,
+    settings: &[u8],
+    ops: &[StoreOp<'_>],
+    mut answer: impl FnMut(&[u8]) -> Vec<u8>,
+) -> String {
+    use busbar_plugin_sdk::store as kind;
+    det::reset();
+    let host: &'static Host = &det::HOST;
+    let mut log = String::new();
+    let image = Admitted::linked(plugin).expect("a linked image");
+    cross(&mut log, "describe", ENTRY_DESCRIBE, |lease| {
+        image.describe(host, lease)
+    });
+    cross(&mut log, "check", ENTRY_OPEN, |lease| {
+        match image.open::<kind::Marker>(host, settings.to_vec(), OPEN_DRY_RUN, lease) {
+            OpenAnswer::Done(status, _) => status,
+            OpenAnswer::Chain(_) => Status::FAULT,
+        }
+    });
+    let mut inst = None;
+    let mut chain = None;
+    let mut need = cross(&mut log, "open", ENTRY_OPEN, |lease| {
+        match image.open::<kind::Marker>(host, settings.to_vec(), 0, lease) {
+            OpenAnswer::Done(status, opened) => {
+                inst = opened;
+                status
+            }
+            OpenAnswer::Chain(c) => {
+                chain = Some(c);
+                Status::NEED
+            }
+        }
+    });
+    for step in 1..=64 {
+        let Some(c) = chain.as_mut() else { break };
+        let results = answer(&need);
+        let mut done = false;
+        need = cross(
+            &mut log,
+            &format!("open.{step}"),
+            ENTRY_RESUME,
+            |lease| match c.resume(results, lease) {
+                Resumed::Need => Status::NEED,
+                Resumed::Done(status, opened) => {
+                    done = true;
+                    inst = opened;
+                    status
+                }
+            },
+        );
+        if done {
+            chain = None;
+        }
+    }
+    let Some(inst) = inst else { return log };
+    cross(&mut log, "info", method(kind::slot::info), |lease| {
+        kind::pack::info(0, |call| inst.call(kind::slot::info, call, lease))
+    });
+    for (n, op) in ops.iter().enumerate() {
+        let (label, slot, bytes) = match *op {
+            StoreOp::Read(b) => ("read", kind::slot::read, b),
+            StoreOp::Scan(b) => ("scan", kind::slot::scan, b),
+            StoreOp::Commit(b) => ("commit", kind::slot::commit, b),
+            StoreOp::Clock(b) => ("clock", kind::slot::clock, b),
+        };
+        let mut bufs = ChainBufs::new();
+        let at = bufs.push(bytes.to_vec());
+        let mut chain = None;
+        let mut need = cross(&mut log, &format!("{label}.{n}"), method(slot), |lease| {
+            let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| match *op {
+                StoreOp::Read(_) => kind::pack::read(0, b.get(at), |c| f(c)),
+                StoreOp::Scan(_) => kind::pack::scan(0, b.get(at), |c| f(c)),
+                StoreOp::Commit(_) => kind::pack::commit(0, b.get(at), |c| f(c)),
+                StoreOp::Clock(_) => kind::pack::clock(0, b.get(at), |c| f(c)),
+            };
+            match inst.start(slot, bufs, pack, lease) {
+                Started::Done(status) => status,
+                Started::Need(c) => {
+                    chain = Some(c);
+                    Status::NEED
+                }
+            }
+        });
+        for step in 1..=64 {
+            let Some(c) = chain.as_mut() else { break };
+            let results = answer(&need);
+            let mut done = false;
+            need = cross(
+                &mut log,
+                &format!("{label}.{n}.{step}"),
+                ENTRY_RESUME,
+                |lease| match c.resume(results, lease) {
+                    Resumed::Need => Status::NEED,
+                    Resumed::Done(status, _) => {
+                        done = true;
+                        status
+                    }
+                },
+            );
+            if done {
+                chain = None;
+            }
+        }
+    }
+    release(ENTRY_CLOSE, inst);
+    log
+}
