@@ -13,7 +13,7 @@ fn canonical(settled: &Settled) -> serde_json::Value {
 
 #[test]
 fn settings_keep_what_155_used_and_drop_every_other_key_with_one_line_each() {
-    let bag = br#"{"db_path":"x.db","busy_timeout_ms":731,"license_key":{"env":"SQLITE_LICENSE_SENTINEL"},"input_budget_bytes":33554432,"future":[1,{"nested":true}]}"#;
+    let bag = br#"{"db_path":"x.db","busy_timeout_ms":731,"retired_key":{"env":"SQLITE_RETIRED_SENTINEL"},"input_budget_bytes":33554432,"future":[1,{"nested":true}]}"#;
     let settled = settle(bag).expect("a 1.5.5 bag converts");
     assert_eq!(
         canonical(&settled),
@@ -21,7 +21,7 @@ fn settings_keep_what_155_used_and_drop_every_other_key_with_one_line_each() {
     );
     assert_eq!(settled.budget, 33554432);
     assert_eq!(settled.lines.len(), 2, "{:?}", settled.lines);
-    for key in ["license_key", "future"] {
+    for key in ["retired_key", "future"] {
         assert_eq!(
             settled.lines.iter().filter(|l| l.contains(key)).count(),
             1,
@@ -143,7 +143,7 @@ fn a_canonical_bag_answers_nothing_and_a_bad_kept_setting_is_refused_as_config()
         let fail = settle(bag).expect_err("refused");
         assert_eq!(
             fail.code(),
-            busbar_plugin_abi::fail::refused::R_CONFIG,
+            busbar_plugin_sdk::fail::refused::R_CONFIG,
             "{}",
             String::from_utf8_lossy(bag)
         );
@@ -166,11 +166,11 @@ fn the_schema_and_open_agree_on_every_bag() {
         (r#"{"input_budget_bytes":16777215}"#, false),
         // u1: a 1.5.x bag's budget under max_out is dropped at settle, so the upgraded bag opens.
         (
-            r#"{"license_key":{"env":"X"},"input_budget_bytes":1024}"#,
+            r#"{"retired_key":{"env":"X"},"input_budget_bytes":1024}"#,
             true,
         ),
         (
-            r#"{"license_key":{"env":"X"},"input_budget_bytes":0}"#,
+            r#"{"retired_key":{"env":"X"},"input_budget_bytes":0}"#,
             false,
         ),
         (r#"{"busy_timeout_ms":25000}"#, true),
@@ -194,9 +194,9 @@ fn the_schema_and_open_agree_on_every_bag() {
     }
     // A 1.5.x bag with other keys is the shape `open` accepts and the schema also covers (round 31).
     let old: serde_json::Value =
-        serde_json::from_str(r#"{"license_key":{"env":"X"},"other":1}"#).unwrap();
+        serde_json::from_str(r#"{"retired_key":{"env":"X"},"other":1}"#).unwrap();
     assert!(validator.is_valid(&old));
-    assert!(settle(br#"{"license_key":{"env":"X"},"other":1}"#).is_ok());
+    assert!(settle(br#"{"retired_key":{"env":"X"},"other":1}"#).is_ok());
 }
 
 #[test]
@@ -230,20 +230,15 @@ fn check_declares_no_endpoint_and_the_store_has_no_transport_rule() {
     }
 }
 
-/// `input_budget_bytes` bounds the work one commit does: the door admits the candidate before the host hashes it.
-/// The host's digest cannot be observed without a host, so this reads the one source that orders the two.
+/// `input_budget_bytes` bounds the work one entry does: the door states it as the store's own `admit`, which the SDK's
+/// adapter runs on the request size before any decode and before the host hashes a candidate.
 #[test]
-fn commit_admits_the_input_budget_before_the_host_hashes_the_candidate() {
+fn the_door_admits_the_input_budget_as_the_stores_own_admit() {
     let door = include_str!("../door.rs");
-    let admit = door
-        .find("self.engine.admit(bytes)?;")
-        .expect("the door admits a commit candidate");
-    let digest = door
-        .find("h.digest_into(Hash::Sha256, bytes, &mut digest)")
-        .expect("the door hashes a commit candidate");
     assert!(
-        admit < digest,
-        "an over-budget candidate is refused before it is hashed"
+        door.contains("fn admit(&self, size: usize)")
+            && door.contains("self.engine()?.admit(size)"),
+        "the door states the input budget as the store's admit"
     );
 }
 
@@ -275,8 +270,8 @@ fn input_budget_bytes_declares_the_unsigned_integer_token_that_settle_reads() {
 /// The data step's leading word chooses the answer class core acts on at open (retry, refuse, report).
 #[test]
 fn each_data_step_word_maps_to_its_answer_class() {
-    use busbar_plugin_abi::fail::{failed, refused};
-    use busbar_plugin_abi::types::Status;
+    use busbar_plugin_sdk::fail::{failed, refused};
+    use busbar_plugin_sdk::types::Status;
     for (text, status, code) in [
         ("LIVE_WRITER: held", Status::REFUSED, refused::R_CONFLICT),
         ("NEWER: format 9", Status::REFUSED, refused::R_VERSION),
@@ -313,7 +308,7 @@ fn check_refuses_the_db_path_spellings_open_refuses() {
         ] {
             assert_eq!(
                 fail.code(),
-                busbar_plugin_abi::fail::refused::R_CONFIG,
+                busbar_plugin_sdk::fail::refused::R_CONFIG,
                 "{path}"
             );
         }
@@ -342,7 +337,7 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
     let below = budget_floor(max_out - 1);
     assert!(below.is_err(), "a budget one byte under max_out is refused");
     let fail = below.expect_err("asserted above");
-    assert_eq!(fail.code(), busbar_plugin_abi::fail::refused::R_CONFIG);
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::refused::R_CONFIG);
     assert_eq!(
         fail.text(),
         "input_budget_bytes 16777215 is below this store's max_out 16777216: core sizes one commit up to \
@@ -354,7 +349,7 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
         b"null",
         b"{}",
         br#"{"db_path":":memory:"}"#,
-        br#"{"busy_timeout_ms":2147483647,"license_key":{"env":"X"}}"#,
+        br#"{"busy_timeout_ms":2147483647,"retired_key":{"env":"X"}}"#,
     ] {
         let settled = settle(bag).expect("accepted");
         assert!(
@@ -371,7 +366,7 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
 /// numbers, and the bag settles to no budget. A current bag's budget under `max_out` is not dropped: `open` refuses it.
 #[test]
 fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens() {
-    let settled = settle(br#"{"db_path":"x.db","license_key":"x","input_budget_bytes":4096}"#)
+    let settled = settle(br#"{"db_path":"x.db","retired_key":"x","input_budget_bytes":4096}"#)
         .expect("converts");
     assert_eq!(
         settled.budget,
@@ -382,7 +377,7 @@ fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens(
     assert_eq!(
         settled.lines,
         vec![
-            "Removed obsolete license_key; SQLite does not use this setting.".to_owned(),
+            "Removed retired_key: busbar 1.5.5's SQLite store did not use this setting.".to_owned(),
             "Removed input_budget_bytes: 4096 is below this store's max_out 16777216, so the upgraded bag keeps no \
              input budget."
                 .to_owned(),
@@ -398,7 +393,7 @@ fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens(
     let clamped = settle(br#"{"busy_timeout_ms":2147483647,"input_budget_bytes":16777215}"#)
         .expect("converts");
     assert_eq!(clamped.budget, usize::MAX);
-    let at = settle(br#"{"license_key":"x","input_budget_bytes":16777216}"#).expect("converts");
+    let at = settle(br#"{"retired_key":"x","input_budget_bytes":16777216}"#).expect("converts");
     assert_eq!(at.budget, 16777216);
     // A current bag keeps what it says, and open's floor refuses it.
     let current = settle(br#"{"input_budget_bytes":4096}"#).expect("accepted");

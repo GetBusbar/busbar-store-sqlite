@@ -12,7 +12,7 @@ Thanks for your interest in improving `busbar-store-sqlite`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `store-sqlite/` holds the plugin's logic and `store-sqlite-plugin/` is the thin `cdylib` that packages it as a droppable `kind: store` plugin. The runtime `busbar-plugin-abi` SDK and dev-only `busbar-plugin-test` safe test host
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `store-sqlite/` holds the plugin's logic and `store-sqlite-plugin/` is the thin `cdylib` that packages it as a droppable `kind: store` plugin. The `busbar-plugin-sdk` crate (the only busbar dependency; conformance cases are data in `testing/conformance/cases.toml`)
 are git dependencies pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)

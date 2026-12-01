@@ -9,7 +9,7 @@
 use crate::cells::{self, Cell};
 use crate::migrate::Arm;
 use crate::migrate_tests::{admit, go, import, path_text, quick, scratch, RECOVERABLE};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::store as wire;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;

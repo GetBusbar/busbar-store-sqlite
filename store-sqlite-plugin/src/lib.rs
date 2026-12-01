@@ -18,4 +18,4 @@ pub use busbar_store_sqlite::{SqliteStore, PLUGIN};
 
 // The exported header, behind `dropped-in` (the cdylib build only).
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_store_sqlite::PLUGIN);
+busbar_plugin_sdk::export!(busbar_store_sqlite::PLUGIN);

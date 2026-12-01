@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_plugin_abi::records::record_size;
+use busbar_plugin_sdk::records::record_size;
 
 const REPLY_MAX: usize = 16 << 20;
 

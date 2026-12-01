@@ -8,9 +8,9 @@
 use crate::engine::Engine;
 use crate::schema::PHYSICAL_VERSION;
 use crate::settings::{settle, Settings};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::records::{Rec, Records, Reply, Writer};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::records::{Rec, Records, Reply, Writer};
+use busbar_plugin_sdk::store as wire;
 
 const DATASET: [u8; 16] = [7; 16];
 const ATOMIC: [u8; 16] = [6; 16];
@@ -18,6 +18,11 @@ const AUTHORITY: [u8; 16] = [5; 16];
 const NS: [u8; 16] = [9; 16];
 const OTHER: [u8; 16] = [8; 16];
 const WRITER: [u8; 16] = [2; 16];
+
+#[path = "crash_tests.rs"]
+mod crash_tests;
+#[path = "engine_shim.rs"]
+mod engine_shim;
 
 #[path = "scan_reply_limit_tests.rs"]
 mod scan_reply_limit_tests;
@@ -490,7 +495,7 @@ fn slot_fields_outside_the_bounds_are_refused_and_touch_nothing() {
     let mut fenced_with_seq = candidate(3, 1, vec![put(b"k", b"v")]);
     fenced_with_seq.slot = wire::SLOT_SELF_FENCED;
     for c in [over, zero_seq, fenced_with_seq] {
-        let fail = try_commit(&e, &c).err().expect("refused");
+        let fail = try_commit(&e, &c).expect_err("refused");
         assert!(is_invalid(&fail));
     }
     assert_eq!(get(&e, b"k"), None);
@@ -512,7 +517,7 @@ fn a_candidate_for_another_dataset_is_refused() {
     let e = engine();
     let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
     c.dataset = [1; 16];
-    assert!(is_invalid(&try_commit(&e, &c).err().expect("refused")));
+    assert!(is_invalid(&try_commit(&e, &c).expect_err("refused")));
 }
 
 // ---- fences, guard, predicates (M1 steps 3-4) ----
@@ -760,14 +765,14 @@ fn the_sdk_decode_refuses_the_g2_shapes_before_the_engine_writes_anything() {
     for (i, m) in shapes.into_iter().enumerate() {
         let c = candidate(i as u8 + 1, 1, vec![m]);
         assert!(
-            is_invalid(&try_commit(&e, &c).err().expect("refused")),
+            is_invalid(&try_commit(&e, &c).expect_err("refused")),
             "shape {i}"
         );
     }
     for key in [vec![], vec![1; 15], vec![1; 17], vec![1; 32]] {
         let mut c = candidate(20, 1, vec![put(b"k", b"v")]);
         c.predicates = vec![(wire::GENERATION_NS, key, None)];
-        assert!(is_invalid(&try_commit(&e, &c).err().expect("refused")));
+        assert!(is_invalid(&try_commit(&e, &c).expect_err("refused")));
     }
     assert_eq!(get(&e, b"k"), None);
 }
@@ -904,7 +909,7 @@ fn a_time_guard_with_unknown_flags_is_refused_by_read_and_commit() {
     let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
     c.guard = bad();
     assert!(
-        is_invalid(&try_commit(&e, &c).err().expect("refused")),
+        is_invalid(&try_commit(&e, &c).expect_err("refused")),
         "a malformed guard is refused, never applied"
     );
     let mut w = Reply::new();
@@ -980,9 +985,7 @@ fn an_exhausted_generation_refuses_the_commit_and_writes_nothing() {
         )
         .unwrap();
     assert!(is_invalid(
-        &try_commit(&e, &candidate(1, 1, vec![put(b"k", b"v")]))
-            .err()
-            .expect("refused")
+        &try_commit(&e, &candidate(1, 1, vec![put(b"k", b"v")])).expect_err("refused")
     ));
     assert_eq!(get(&e, b"k"), None);
     let slots: i64 = e
@@ -1072,9 +1075,7 @@ fn a_request_over_the_input_budget_is_refused_before_it_is_decoded() {
         "exactly the budget is accepted"
     );
     let big = candidate(1, 1, vec![put(b"k", &[0; 200])]);
-    assert!(is_invalid(
-        &try_commit(&tight, &big).err().expect("refused")
-    ));
+    assert!(is_invalid(&try_commit(&tight, &big).expect_err("refused")));
 }
 
 #[test]
@@ -1354,7 +1355,7 @@ fn a_file_that_is_not_sqlite_fails_with_sqlites_reason_and_is_left_alone() {
     let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
         .err()
         .expect("refused");
-    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_UNAVAILABLE);
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_UNAVAILABLE);
     assert!(fail.text().contains("not a database"), "{}", fail.text());
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -1729,9 +1730,10 @@ fn long_range_prefix_keeps_a_precise_upper_bound() {
                 counter.fetch_add(1, Ordering::Relaxed);
                 false
             }),
-        );
+        )
+        .unwrap();
         assert_eq!(crate::engine::delete_range(&c, NS, &prefix, 75).unwrap(), 0);
-        c.progress_handler(0, None::<fn() -> bool>);
+        c.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(
             steps.load(Ordering::Relaxed) < 200,
             "range visited unrelated keys"
