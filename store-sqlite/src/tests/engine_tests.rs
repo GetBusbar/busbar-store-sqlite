@@ -1673,7 +1673,7 @@ fn bounded_range_delete_matches_the_prefix_model() {
             let n = before.len() - want.len();
             let tx = c.transaction().unwrap();
             assert_eq!(
-                crate::engine::delete_range(&tx, NS, prefix, length).unwrap(),
+                crate::engine::delete_range(&tx, NS, prefix, length, &mut Vec::new()).unwrap(),
                 n
             );
             assert_eq!(remaining(&tx), want, "prefix {prefix:?} length {length}");
@@ -1736,7 +1736,10 @@ fn long_range_prefix_keeps_a_precise_upper_bound() {
             }),
         )
         .unwrap();
-        assert_eq!(crate::engine::delete_range(&c, NS, &prefix, 75).unwrap(), 0);
+        assert_eq!(
+            crate::engine::delete_range(&c, NS, &prefix, 75, &mut Vec::new()).unwrap(),
+            0
+        );
         c.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(
             steps.load(Ordering::Relaxed) < 200,
