@@ -5,6 +5,7 @@
 //! an op or an open fails, out of line and outside the request-path marker.
 
 use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::host::{Digest, Hash, HostExt};
 
 /// A SQLite error as FAILED: BUSY or LOCKED is contention (F_BUSY), anything else the backend being unavailable.
 /// SQLite's own text (it names a cause and at most a table or column, never a stored value) is the diagnostic.
@@ -36,23 +37,39 @@ pub(crate) fn config_text(text: &str) -> String {
     format!("CONFIG: {text}")
 }
 
-/// The open's text when the host's random source fails.
+/// A fresh nonzero 16-byte identity from the host's random source (open-time only).
 #[cold]
 #[inline(never)]
-pub(crate) fn random_unavailable() -> String {
-    String::from("STORE: the host's random source is unavailable")
+pub(crate) fn entropy(h: &impl HostExt) -> Result<[u8; 16], String> {
+    loop {
+        let id = h
+            .random::<16>()
+            .map_err(|_| "STORE: the host's random source is unavailable".to_owned())?;
+        if id != [0; 16] {
+            return Ok(id);
+        }
+    }
 }
 
-/// The open's text when the host's SHA-256 fails.
+/// One link of the migration's SHA-256 chain: the digest of `prev`, then the length-prefixed `key` and `value`
+/// (open-time only).
 #[cold]
 #[inline(never)]
-pub(crate) fn sha256_unavailable() -> String {
-    String::from("STORE: the host's SHA-256 is unavailable")
-}
-
-/// The open's text when the host's SHA-256 is not 32 bytes.
-#[cold]
-#[inline(never)]
-pub(crate) fn sha256_size() -> String {
-    String::from("STORE: the host's SHA-256 is not 32 bytes")
+pub(crate) fn chain(
+    h: &impl HostExt,
+    prev: &[u8; 32],
+    key: &[u8],
+    value: &[u8],
+) -> Result<[u8; 32], String> {
+    let mut bytes = Vec::with_capacity(prev.len() + 16 + key.len() + value.len());
+    bytes.extend_from_slice(prev);
+    for part in [key, value] {
+        bytes.extend_from_slice(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
+        bytes.extend_from_slice(part);
+    }
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, &bytes, &mut digest)
+        .map_err(|_| "STORE: the host's SHA-256 is unavailable".to_owned())?;
+    <[u8; 32]>::try_from(digest.as_slice())
+        .map_err(|_| "STORE: the host's SHA-256 is not 32 bytes".to_owned())
 }
