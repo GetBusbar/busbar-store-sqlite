@@ -63,8 +63,95 @@ const IMMEDIATE: &str = "BEGIN IMMEDIATE";
 /// default of 16 would evict and re-parse.
 const STATEMENTS: usize = 32;
 
-/// Stack storage for the common prefix successor; longer bounds use a fallible allocation.
+/// Stack storage for the common prefix successor; longer bounds use the connection's reused buffer.
 const BOUND: usize = 64;
+
+/// The one connection and the buffers its entries reuse, under the same mutex.
+pub(crate) struct Conn {
+    sqlite: Connection,
+    scratch: Scratch,
+}
+
+impl std::ops::Deref for Conn {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.sqlite
+    }
+}
+
+impl std::ops::DerefMut for Conn {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.sqlite
+    }
+}
+
+/// Per-entry staging, reused by every entry and empty between entries ([`Reused`] empties it).
+#[derive(Default)]
+struct Scratch {
+    /// A scan page's ROW tails (key then value), back to back; wiped as it is released.
+    page: SecureVec,
+    /// Each staged row: its key length and its tail's span in `page`.
+    rows: Vec<(u32, usize, usize)>,
+    /// A commit's next generation per mutated namespace.
+    advances: Vec<u64>,
+    /// A range delete's prefix successor when it exceeds the stack buffer.
+    bound: Vec<u8>,
+}
+
+/// The scratch for one entry: emptied (the page wiped) when the entry ends, on every path, and retained for what
+/// the next entry may reuse. Capacity follows admitted request/page high-water marks.
+struct Reused<'s>(&'s mut Scratch);
+
+impl Drop for Reused<'_> {
+    fn drop(&mut self) {
+        let s = &mut *self.0;
+        s.page.clear();
+        s.rows.clear();
+        s.advances.clear();
+        s.bound.clear();
+    }
+}
+
+/// A commit's record lookup, PUT and DELETE statements, each taken from the cache once per commit, on first use
+/// (rusqlite keys every statement it hands out by a fresh `Arc<str>`, and a cache round trip per condition, effect
+/// or generation is that much work again).
+struct Statements<'c> {
+    c: &'c Connection,
+    get: Option<rusqlite::CachedStatement<'c>>,
+    put: Option<rusqlite::CachedStatement<'c>>,
+    delete: Option<rusqlite::CachedStatement<'c>>,
+}
+
+impl<'c> Statements<'c> {
+    fn new(c: &'c Connection) -> Self {
+        Self {
+            c,
+            get: None,
+            put: None,
+            delete: None,
+        }
+    }
+    fn get(&mut self) -> Result<&mut rusqlite::CachedStatement<'c>, Fail> {
+        cached(self.c, &mut self.get, GET)
+    }
+    fn put(&mut self) -> Result<&mut rusqlite::CachedStatement<'c>, Fail> {
+        cached(self.c, &mut self.put, PUT)
+    }
+    fn delete(&mut self) -> Result<&mut rusqlite::CachedStatement<'c>, Fail> {
+        cached(self.c, &mut self.delete, DELETE)
+    }
+}
+
+fn cached<'s, 'c>(
+    c: &'c Connection,
+    held: &'s mut Option<rusqlite::CachedStatement<'c>>,
+    sql: &str,
+) -> Result<&'s mut rusqlite::CachedStatement<'c>, Fail> {
+    if held.is_none() {
+        *held = Some(c.prepare_cached(sql).map_err(db)?);
+    }
+    held.as_mut().ok_or_else(corrupt)
+}
 
 struct Tx<'c>(&'c Connection);
 
@@ -112,12 +199,7 @@ impl std::ops::Deref for Tx<'_> {
 /// A SQLite error as FAILED: BUSY or LOCKED is contention (F_BUSY), anything else the backend being unavailable.
 /// SQLite's own text (it names a cause and at most a table or column, never a stored value) is the diagnostic.
 fn db(e: rusqlite::Error) -> Fail {
-    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
-    let code = match e.sqlite_error_code() {
-        Some(DatabaseBusy | DatabaseLocked) => failed::F_BUSY,
-        _ => failed::F_UNAVAILABLE,
-    };
-    Fail::failed_because(code, format!("sqlite: {e}"))
+    crate::cold::db(e)
 }
 
 fn invalid(text: &'static str) -> Fail {
@@ -159,6 +241,7 @@ pub(crate) fn delete_range(
     ns: [u8; 16],
     prefix: &[u8],
     length: i64,
+    extended: &mut Vec<u8>,
 ) -> Result<usize, CandidateError> {
     if prefix.is_empty() {
         return candidate_statement(
@@ -170,15 +253,15 @@ pub(crate) fn delete_range(
         .map_err(|e| CandidateError::Other(db(e)));
     }
     let mut upper = [0; BOUND];
-    let mut extended = Vec::new();
     // Increment the last non-FF byte and discard everything after it.
     let bound = if let Some(end) = prefix.iter().rposition(|b| *b != 0xff) {
         let bytes = if let Some(bytes) = upper.get_mut(..=end) {
             bytes.copy_from_slice(&prefix[..=end]);
             bytes
         } else {
+            extended.clear();
             extended
-                .try_reserve_exact(end + 1)
+                .try_reserve(end + 1)
                 .map_err(|_| CandidateError::Other(limit()))?;
             extended.extend_from_slice(&prefix[..=end]);
             extended.as_mut_slice()
@@ -225,10 +308,10 @@ fn with_value<T>(
     f(Some(value))
 }
 
-/// The generation of `ns`: the nonzero record `commit` keeps for it, or 0 when it was never mutated.
-fn generation(c: &Connection, ns: [u8; 16]) -> Result<u64, Fail> {
-    let mut statement = c.prepare_cached(GET).map_err(db)?;
-    with_value(&mut statement, wire::GENERATION_NS, &ns, |v| {
+/// The generation of `ns`: the nonzero record `commit` keeps for it, or 0 when it was never mutated (`get` is
+/// the record lookup).
+fn generation(get: &mut rusqlite::Statement<'_>, ns: [u8; 16]) -> Result<u64, Fail> {
+    with_value(get, wire::GENERATION_NS, &ns, |v| {
         let Some(v) = v else {
             return Ok(0);
         };
@@ -239,9 +322,10 @@ fn generation(c: &Connection, ns: [u8; 16]) -> Result<u64, Fail> {
     })
 }
 
-fn put(c: &Connection, ns: [u8; 16], key: &[u8], v: &[u8]) -> Result<(), Fail> {
-    c.prepare_cached(PUT)
-        .and_then(|mut s| s.execute(params![ns.as_slice(), key, v]))
+fn put(statements: &mut Statements<'_>, ns: [u8; 16], key: &[u8], v: &[u8]) -> Result<(), Fail> {
+    statements
+        .put()?
+        .execute(params![ns.as_slice(), key, v])
         .map(drop)
         .map_err(db)
 }
@@ -302,8 +386,9 @@ fn record(
 
 /// One FENCE or PREDICATE against the pre-mutation state (a condition on `GENERATION_NS` names the namespace whose
 /// generation record it reads: the plain lookup, since the record sits in that namespace).
-fn holds(c: &Connection, cond: &Cond<'_>) -> Result<bool, CandidateError> {
-    let mut statement = candidate_statement(c, GET, &[&cond.namespace.as_slice(), &cond.key])?;
+fn holds(statements: &mut Statements<'_>, cond: &Cond<'_>) -> Result<bool, CandidateError> {
+    let statement = statements.get()?;
+    bind_all(statement, &[&cond.namespace.as_slice(), &cond.key])?;
     let mut rows = statement.raw_query();
     let Some(row) = rows.next().map_err(db)? else {
         return Ok(slot::holds(cond.tag, cond.expected, None));
@@ -382,7 +467,7 @@ pub(crate) struct Engine {
     authority: [u8; 16],
     /// The most request bytes one entry accepts (`input_budget_bytes`; `usize::MAX` = host admission only).
     budget: usize,
-    connection: Mutex<Connection>,
+    connection: Mutex<Conn>,
     pub(crate) memory: bool,
 }
 
@@ -418,12 +503,7 @@ impl Engine {
             {
                 Ok(file) => drop(file),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(Fail::failed_because(
-                        failed::F_UNAVAILABLE,
-                        format!("the SQLite file could not be created: {error}"),
-                    ))
-                }
+                Err(error) => return Err(crate::cold::create_failed(&error)),
             }
         }
         let mut flags =
@@ -525,7 +605,10 @@ impl Engine {
             atomic_domain: ids[1],
             authority: ids[2],
             budget,
-            connection: Mutex::new(c),
+            connection: Mutex::new(Conn {
+                sqlite: c,
+                scratch: Scratch::default(),
+            }),
             memory,
         })
     }
@@ -544,11 +627,11 @@ impl Engine {
 
     /// The connection, for the tests that look at the file the engine serves.
     #[cfg(test)]
-    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Conn> {
         self.guard().expect("the connection")
     }
 
-    fn guard(&self) -> Result<MutexGuard<'_, Connection>, Fail> {
+    fn guard(&self) -> Result<MutexGuard<'_, Conn>, Fail> {
         self.connection.lock().map_err(|_| {
             Fail::failed_because(
                 failed::F_UNAVAILABLE,
@@ -603,7 +686,7 @@ impl Engine {
     pub(crate) fn read_values(&self, read: &Read<'_>, out: &mut Values) -> Result<(), Fail> {
         self.bind(read.dataset)?;
         let mut c = self.guard()?;
-        let tx = Tx::begin(&mut c, DEFERRED).map_err(db)?;
+        let tx = Tx::begin(&mut c.sqlite, DEFERRED).map_err(db)?;
         let now = Self::now(&tx)?;
         let done = |code| wire::ReadDone {
             code,
@@ -643,10 +726,14 @@ impl Engine {
             ));
         }
         let mut c = self.guard()?;
-        let tx = Tx::begin(&mut c, DEFERRED).map_err(db)?;
-        let g = generation(&tx, scan.namespace)?;
+        let Conn { sqlite, scratch } = &mut *c;
+        let mut scratch = Reused(scratch);
+        let Scratch { page, rows, .. } = &mut *scratch.0;
+        let tx = Tx::begin(sqlite, DEFERRED).map_err(db)?;
+        let g = generation(&mut tx.prepare_cached(GET).map_err(db)?, scan.namespace)?;
         if !allow_change && pinned && scan.generation != g {
             drop(tx);
+            drop(scratch);
             drop(c);
             out.done(&wire::ScanDone {
                 code: wire::SCAN_STALE,
@@ -664,7 +751,7 @@ impl Engine {
             .query(params![scan.namespace.as_slice(), bound])
             .map_err(db)?;
         // SCAN_DONE precedes the rows, so stage each key and value together as the ROW tail.
-        let mut rows: Vec<(u32, SecureVec)> = Vec::new();
+        // Stage tails in the connection's reused secure page.
         let mut used = 0usize;
         let mut encoded = room(std::mem::size_of::<wire::ScanDone>());
         let mut more = false;
@@ -692,30 +779,29 @@ impl Engine {
             }
             rows.try_reserve(1).map_err(|_| limit())?;
             let key_len = u32::try_from(key.len()).map_err(|_| limit())?;
-            let mut tail = SecureVec::with_capacity(size).map_err(|_| limit())?;
-            tail.extend(key).map_err(|_| limit())?;
-            tail.extend(value).map_err(|_| limit())?;
-            rows.push((key_len, tail));
+            let start = page.len();
+            page.extend(key).map_err(|_| limit())?;
+            page.extend(value).map_err(|_| limit())?;
+            rows.push((key_len, start, page.len()));
             used += size;
             encoded += row_size;
         }
         // A final row needs no cursor. Once a following row is observed, make room
         // for NEXT, rolling back the last staged row if its cursor would overflow.
         if more {
-            while let Some((key_len, tail)) = rows.last() {
-                if room(*key_len as usize) <= OUT_MAX - encoded {
+            while let Some(&(key_len, start, stop)) = rows.last() {
+                if room(key_len as usize) <= OUT_MAX - encoded {
                     break;
                 }
-                encoded -= room(std::mem::size_of::<wire::RowRec>() + tail.len());
+                encoded -= room(std::mem::size_of::<wire::RowRec>() + stop - start);
                 rows.pop();
+                page.truncate(start);
             }
         }
-        // The staged rows and generation now own the entire page. Other operations can use
-        // the connection while the reply is written and each secure row buffer is wiped.
+        // End the snapshot before writing the reply; Reused wipes the secure page on every exit.
         drop(cursor);
         drop(stmt);
         drop(tx);
-        drop(c);
         if more && rows.is_empty() {
             return Err(invalid(
                 "one row is larger than the scan's max_bytes or encoded reply limit, so no page can hold it",
@@ -731,7 +817,8 @@ impl Engine {
             generation: g,
         })?;
         let count = rows.len();
-        for (i, (key_len, tail)) in rows.into_iter().enumerate() {
+        for (i, &(key_len, start, stop)) in rows.iter().enumerate() {
+            let tail = page.as_slice().get(start..stop).ok_or_else(corrupt)?;
             let (key, value) = tail.split_at(key_len as usize);
             out.row(key, value)?;
             if more && i + 1 == count {
@@ -761,7 +848,13 @@ impl Engine {
         // The native conformance subject's crash injection (tests only): see [`Cut`].
         let mut cut = Cut::take(self.dataset);
         let mut conn = self.guard()?;
-        let tx = Tx::begin(&mut conn, IMMEDIATE).map_err(db)?;
+        let Conn { sqlite, scratch } = &mut *conn;
+        let mut scratch = Reused(scratch);
+        let Scratch {
+            advances, bound, ..
+        } = &mut *scratch.0;
+        let tx = Tx::begin(sqlite, IMMEDIATE).map_err(db)?;
+        let mut st = Statements::new(&tx);
         let now = Self::now(&tx)?;
         let answer = |code: u32| wire::Committed {
             code,
@@ -790,10 +883,15 @@ impl Engine {
         }
         // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
         for fence in &c.head.fences {
-            let held = match holds(&tx, fence) {
+            let held = match holds(&mut st, fence) {
                 Ok(held) => held,
                 Err(error) => {
-                    return finish_candidate_error(tx, error, answer(wire::COMMIT_CAPACITY_REFUSED))
+                    drop(st);
+                    return finish_candidate_error(
+                        tx,
+                        error,
+                        answer(wire::COMMIT_CAPACITY_REFUSED),
+                    );
                 }
             };
             if !held {
@@ -808,14 +906,15 @@ impl Engine {
         };
         if verdict.is_none() {
             for predicate in &c.predicates {
-                let held = match holds(&tx, predicate) {
+                let held = match holds(&mut st, predicate) {
                     Ok(held) => held,
                     Err(error) => {
+                        drop(st);
                         return finish_candidate_error(
                             tx,
                             error,
                             answer(wire::COMMIT_CAPACITY_REFUSED),
-                        )
+                        );
                     }
                 };
                 if !held {
@@ -834,18 +933,19 @@ impl Engine {
                 cut.at()?;
                 record(&tx, writer, index, seq, &fp, verdict, now)?;
                 cut.at()?;
+                drop(st);
                 tx.commit().map_err(db)?;
                 cut.at()?;
             }
             return Ok(answer(verdict.code()));
         }
         // Step 5: every namespace's next generation, checked before any effect.
-        let mut advances = Vec::new();
+
         advances
             .try_reserve_exact(mutated_namespaces.len())
             .map_err(|_| limit())?;
         for &(ns, _) in &mutated_namespaces {
-            let next = generation(&tx, ns)?
+            let next = generation(st.get()?, ns)?
                 .checked_add(1)
                 .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
             advances.push(next);
@@ -857,18 +957,24 @@ impl Engine {
         }
         for m in &c.mutations {
             cut.at()?;
-            match apply(&tx, m) {
+            match apply(&mut st, bound, m) {
                 Ok(()) => {}
                 Err(error) => {
-                    return finish_candidate_error(tx, error, answer(wire::COMMIT_CAPACITY_REFUSED))
+                    drop(st);
+                    return finish_candidate_error(
+                        tx,
+                        error,
+                        answer(wire::COMMIT_CAPACITY_REFUSED),
+                    );
                 }
             }
         }
-        for ((ns, _), next) in mutated_namespaces.into_iter().zip(advances) {
+        for (&(ns, _), &next) in mutated_namespaces.iter().zip(advances.iter()) {
             cut.at()?;
-            put(&tx, wire::GENERATION_NS, &ns, &next.to_le_bytes())?;
+            put(&mut st, wire::GENERATION_NS, &ns, &next.to_le_bytes())?;
         }
         cut.at()?;
+        drop(st);
         // A COMMIT error can be ambiguous. Never turn it into a false refusal: it is FAILED, and core reads back.
         tx.commit().map_err(db)?;
         cut.at()?;
@@ -896,12 +1002,21 @@ fn candidate_statement<'a>(
     values: &[&dyn rusqlite::ToSql],
 ) -> Result<rusqlite::CachedStatement<'a>, CandidateError> {
     let mut statement = c.prepare_cached(sql).map_err(db)?;
+    bind_all(&mut statement, values)?;
+    Ok(statement)
+}
+
+/// Binds every parameter of `statement` from the candidate; a binding SQLite refuses keeps its native identity.
+fn bind_all(
+    statement: &mut rusqlite::Statement<'_>,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<(), CandidateError> {
     for (index, value) in values.iter().enumerate() {
         statement
             .raw_bind_parameter(index + 1, *value)
             .map_err(CandidateError::Native)?;
     }
-    Ok(statement)
+    Ok(())
 }
 
 /// Called only before either COMMIT path. A failed explicit rollback stays failure even if Drop's
@@ -921,12 +1036,18 @@ fn finish_candidate_error(
     }
 }
 
-/// One mutation's effect against the transaction's own state (a `DeleteRange` selects its keys now).
-fn apply(tx: &Connection, m: &Mut<'_>) -> Result<(), CandidateError> {
+/// One mutation's effect against the transaction's own state (a `DeleteRange` selects its keys now; `bound` holds
+/// a long prefix's successor).
+fn apply(
+    statements: &mut Statements<'_>,
+    bound: &mut Vec<u8>,
+    m: &Mut<'_>,
+) -> Result<(), CandidateError> {
+    let tx = statements.c;
     match m.tag {
         wire::MUTATION_PUT => {
-            let mut statement =
-                candidate_statement(tx, PUT, &[&m.namespace.as_slice(), &m.key, &m.value])?;
+            let statement = statements.put()?;
+            bind_all(statement, &[&m.namespace.as_slice(), &m.key, &m.value])?;
             // The admitted records schema has no triggers or computed columns: this statement binds
             // the candidate namespace/key/value and builds precisely its replacement record.
             statement
@@ -935,7 +1056,9 @@ fn apply(tx: &Connection, m: &Mut<'_>) -> Result<(), CandidateError> {
                 .map_err(CandidateError::Native)
         }
         wire::MUTATION_DELETE => {
-            candidate_statement(tx, DELETE, &[&m.namespace.as_slice(), &m.key])?
+            let statement = statements.delete()?;
+            bind_all(statement, &[&m.namespace.as_slice(), &m.key])?;
+            statement
                 .raw_execute()
                 .map(drop)
                 .map_err(|e| CandidateError::Other(db(e)))
@@ -951,7 +1074,7 @@ fn apply(tx: &Connection, m: &Mut<'_>) -> Result<(), CandidateError> {
         wire::MUTATION_DELETE_RANGE => {
             // SQLite cannot hold a key with a byte length above i64::MAX, so none can match.
             match i64::try_from(m.exact_length) {
-                Ok(length) => delete_range(tx, m.namespace, m.key, length).map(drop),
+                Ok(length) => delete_range(tx, m.namespace, m.key, length, bound).map(drop),
                 Err(_) => Ok(()),
             }
         }

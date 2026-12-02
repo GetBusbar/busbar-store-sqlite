@@ -36,6 +36,28 @@ fn seed(e: &Engine, key: &[u8]) {
         .unwrap();
 }
 
+fn read_request(keys: usize) -> Vec<u8> {
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: DATASET,
+            guard: unguarded(),
+        },
+    )
+    .unwrap();
+    for i in 0..keys {
+        let key = [b'k', i as u8];
+        w.put_pod_tail(
+            wire::tag::ADDRESS,
+            &wire::AddressRec { namespace: NS },
+            &key,
+        )
+        .unwrap();
+    }
+    w.as_bytes().to_vec()
+}
+
 fn scan_request(max_rows: u32) -> Vec<u8> {
     let mut w = Reply::new();
     w.put_pod(
@@ -52,6 +74,16 @@ fn scan_request(max_rows: u32) -> Vec<u8> {
     .unwrap();
     w.put(wire::tag::SCAN_PREFIX, b"s").unwrap();
     w.as_bytes().to_vec()
+}
+
+fn read_calls(e: &Engine, req: &[u8]) -> usize {
+    let read = Read::parse(req).expect("read");
+    let mut warm = Values::new();
+    warm.reserve(ROOM);
+    e.read_values(&read, &mut warm).expect("warm read");
+    let mut out = Values::new();
+    out.reserve(ROOM);
+    heap_calls(|| e.read_values(&read, &mut out).expect("read"))
 }
 
 fn scan_calls(e: &Engine, req: &[u8]) -> usize {
@@ -93,6 +125,18 @@ fn fenced_puts(seq: u64, n: u8) -> Candidate {
 }
 
 #[test]
+fn a_read_makes_one_heap_call_per_statement_whatever_its_address_count() {
+    let e = engine();
+    for i in 0..33u8 {
+        seed(&e, &[b'k', i]);
+    }
+    let one = read_calls(&e, &read_request(1));
+    let many = read_calls(&e, &read_request(33));
+    println!("read heap calls: 1 address {one}, 33 addresses {many}");
+    assert_eq!(one, many, "a read stages no addresses on the heap");
+}
+
+#[test]
 fn a_scan_makes_one_heap_call_per_statement_whatever_its_row_count() {
     let e = engine();
     for i in 0..64u8 {
@@ -120,5 +164,20 @@ fn a_commit_prepares_each_statement_once_and_stages_no_generations_on_the_heap()
     assert_eq!(
         one, many,
         "a commit takes each statement from the cache once and reuses its generation buffer"
+    );
+}
+
+#[test]
+fn a_long_range_prefix_bound_is_no_fresh_buffer() {
+    let e = engine();
+    let range = |seq, len| candidate(1, seq, vec![Mutation::Range(NS, vec![b'p'; len], 175)]);
+    // Warm, past the stack successor buffer.
+    assert_eq!(code(&e, &range(1, 140)), wire::COMMIT_APPLIED);
+    let calls = commit_calls(&e, &range(2, 70));
+    println!("long-prefix range commit heap calls beyond the SDK decode: {calls}");
+    assert_eq!(
+        calls,
+        commit_calls(&e, &range(3, 140)),
+        "a long prefix's upper bound lives in the engine's reused buffer"
     );
 }
