@@ -37,18 +37,12 @@ pub(crate) fn config_text(text: &str) -> String {
     format!("CONFIG: {text}")
 }
 
-/// A fresh nonzero 16-byte identity from the host's random source (open-time only).
+/// One draw from the host's random source (open-time only); the caller rejects an all-zero identity.
 #[cold]
 #[inline(never)]
-pub(crate) fn entropy(h: &impl HostExt) -> Result<[u8; 16], String> {
-    loop {
-        let id = h
-            .random::<16>()
-            .map_err(|_| "STORE: the host's random source is unavailable".to_owned())?;
-        if id != [0; 16] {
-            return Ok(id);
-        }
-    }
+pub(crate) fn random16(h: &impl HostExt) -> Result<[u8; 16], String> {
+    h.random::<16>()
+        .map_err(|_| "STORE: the host's random source is unavailable".to_owned())
 }
 
 /// One link of the migration's SHA-256 chain: the digest of `prev`, then the length-prefixed `key` and `value`
@@ -63,10 +57,10 @@ pub(crate) fn chain(
 ) -> Result<[u8; 32], String> {
     let mut bytes = Vec::with_capacity(prev.len() + 16 + key.len() + value.len());
     bytes.extend_from_slice(prev);
-    for part in [key, value] {
-        bytes.extend_from_slice(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
-        bytes.extend_from_slice(part);
-    }
+    bytes.extend_from_slice(&u64::try_from(key.len()).unwrap_or(u64::MAX).to_le_bytes());
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(&u64::try_from(value.len()).unwrap_or(u64::MAX).to_le_bytes());
+    bytes.extend_from_slice(value);
     let mut digest = Digest::empty();
     h.digest_into(Hash::Sha256, &bytes, &mut digest)
         .map_err(|_| "STORE: the host's SHA-256 is unavailable".to_owned())?;
