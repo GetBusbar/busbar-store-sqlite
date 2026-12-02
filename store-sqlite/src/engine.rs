@@ -730,7 +730,8 @@ impl Engine {
         let mut scratch = Reused(scratch);
         let Scratch { page, rows, .. } = &mut *scratch.0;
         let tx = Tx::begin(sqlite, DEFERRED).map_err(db)?;
-        let g = generation(&mut tx.prepare_cached(GET).map_err(db)?, scan.namespace)?;
+        let mut get = tx.prepare_cached(GET).map_err(db)?;
+        let g = generation(&mut get, scan.namespace)?;
         if !allow_change && pinned && scan.generation != g {
             drop(tx);
             drop(scratch);
@@ -849,7 +850,7 @@ impl Engine {
         let mut cut = Cut::take(self.dataset);
         let mut conn = self.guard()?;
         let Conn { sqlite, scratch } = &mut *conn;
-        let mut scratch = Reused(scratch);
+        let scratch = Reused(scratch);
         let Scratch {
             advances, bound, ..
         } = &mut *scratch.0;
