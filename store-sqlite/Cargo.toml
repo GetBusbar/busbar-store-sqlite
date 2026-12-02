@@ -31,6 +31,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 # Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
 # this image over the SDK's host side.
 golden = ["busbar-plugin-sdk/host"]
+# Test-only (workspace.metadata.busbar test-only-features): the SDK allocation watch the hot-path alloc tests count with.
+test-alloc = ["busbar-plugin-sdk/test-support"]
 
 [dev-dependencies]
 jsonschema = { workspace = true }
