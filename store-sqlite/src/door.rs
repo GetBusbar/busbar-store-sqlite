@@ -59,6 +59,15 @@ pub(crate) fn fail_of(text: String) -> Fail {
     }
 }
 
+fn entropy(h: &impl HostExt) -> Result<[u8; 16], String> {
+    loop {
+        let id = cold::random16(h)?;
+        if id != [0; 16] {
+            return Ok(id);
+        }
+    }
+}
+
 impl SqliteStore {
     fn engine(&self) -> Result<&Engine, Fail> {
         self.engine
@@ -90,7 +99,7 @@ impl Plugin for SqliteStore {
         };
         let h = cx.services();
         let mut gate = |n: u64| migrate_admit(cx, n).map_err(|f| cold::config_text(f.text()));
-        let mut mint = || cold::entropy(h);
+        let mut mint = || entropy(h);
         let mut chain =
             |prev: &[u8; 32], key: &[u8], value: &[u8]| cold::chain(h, prev, key, value);
         let location = settings.location()?;
