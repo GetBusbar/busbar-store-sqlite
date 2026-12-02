@@ -13,6 +13,7 @@
 //! SDK's macro, so this crate writes no `unsafe` token.
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub use busbar_store_sqlite::{SqliteStore, PLUGIN};
 
