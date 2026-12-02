@@ -11,7 +11,7 @@
 //! (`migrate_admit`) before the first data, DDL or marker write, and only then opens the native file.
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::level;
+use busbar_plugin_sdk::host::{level, HostExt};
 use busbar_plugin_sdk::typed::store::{
     migrate_admit, ClockRec, CommitReq, Committed, InfoRec, ReadReq, Rows, ScanReq, Store, Values,
     DUR_LOCAL, M_CLOCK, M_COMMIT, M_READ, M_SCAN,
