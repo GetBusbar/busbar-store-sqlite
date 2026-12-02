@@ -11,13 +11,14 @@
 //! (`migrate_admit`) before the first data, DDL or marker write, and only then opens the native file.
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::{level, Digest, Hash, HostExt};
+use busbar_plugin_sdk::host::{level, HostExt};
 use busbar_plugin_sdk::typed::store::{
     migrate_admit, ClockRec, CommitReq, Committed, InfoRec, ReadReq, Rows, ScanReq, Store, Values,
     DUR_LOCAL, M_CLOCK, M_COMMIT, M_READ, M_SCAN,
 };
 use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Full, Plugin, Settled};
 
+use crate::cold;
 use crate::engine::Engine;
 use crate::migrate::{self, Env, Hooks};
 use crate::settings::{self, Settings};
@@ -60,9 +61,7 @@ pub(crate) fn fail_of(text: String) -> Fail {
 
 fn entropy(h: &impl HostExt) -> Result<[u8; 16], String> {
     loop {
-        let id = h
-            .random::<16>()
-            .map_err(|_| "STORE: the host's random source is unavailable".to_owned())?;
+        let id = cold::random16(h)?;
         if id != [0; 16] {
             return Ok(id);
         }
@@ -99,23 +98,10 @@ impl Plugin for SqliteStore {
             return Ok(this);
         };
         let h = cx.services();
-        let mut gate = |n: u64| migrate_admit(cx, n).map_err(|f| format!("CONFIG: {}", f.text()));
+        let mut gate = |n: u64| migrate_admit(cx, n).map_err(|f| cold::config_text(f.text()));
         let mut mint = || entropy(h);
-        let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| {
-            let mut bytes = Vec::with_capacity(prev.len() + 16 + key.len() + value.len());
-            bytes.extend_from_slice(prev);
-            for part in [key, value] {
-                bytes.extend_from_slice(
-                    &u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes(),
-                );
-                bytes.extend_from_slice(part);
-            }
-            let mut digest = Digest::empty();
-            h.digest_into(Hash::Sha256, &bytes, &mut digest)
-                .map_err(|_| "STORE: the host's SHA-256 is unavailable".to_owned())?;
-            <[u8; 32]>::try_from(digest.as_slice())
-                .map_err(|_| "STORE: the host's SHA-256 is not 32 bytes".to_owned())
-        };
+        let mut chain =
+            |prev: &[u8; 32], key: &[u8], value: &[u8]| cold::chain(h, prev, key, value);
         let location = settings.location()?;
         migrate::run_location(
             &location,

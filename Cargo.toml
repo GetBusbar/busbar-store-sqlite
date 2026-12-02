@@ -35,7 +35,7 @@ repository = "https://github.com/GetBusbar/busbar-store-sqlite"
 # forwarding to busbar-contract test-support/abi-scan/test-seal or to a loader/facade feature). Neither
 # member declares a feature, so the list is empty.
 [workspace.metadata.busbar]
-test-only-features = ["golden"]
+test-only-features = ["golden", "busbar-store-sqlite/test-alloc"]
 
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
