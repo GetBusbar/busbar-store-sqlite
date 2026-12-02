@@ -30,6 +30,10 @@ mod scan_reply_limit_tests;
 #[path = "capacity_tests.rs"]
 mod capacity_tests;
 
+#[cfg(feature = "test-alloc")]
+#[path = "hot_path_alloc_tests.rs"]
+mod hot_path_alloc_tests;
+
 /// An engine over a fresh in-memory file whose three identities are the constants above.
 fn engine() -> Engine {
     engine_with(usize::MAX)
