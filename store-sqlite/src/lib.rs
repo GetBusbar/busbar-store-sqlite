@@ -11,6 +11,7 @@
 //! `busbar-store-sqlite-plugin` crate, which exports the same header as `busbar_plugin` (`export!`).
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod cells;
 /// The cold sibling of the request-path modules: failure text, outside the marker.
