@@ -1779,3 +1779,6 @@ fn file_uri_rw_never_creates_and_rwc_uses_the_decoded_path() {
     assert_eq!(location.path, path.canonicalize().unwrap());
     assert!(!location.create, "mode=rw, not `rw#prod`");
 }
+
+#[path = "rc1_promises.rs"]
+mod rc1_promises;
