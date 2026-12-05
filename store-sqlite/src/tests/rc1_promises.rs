@@ -34,7 +34,7 @@ fn assert_all_three(e: &Engine, counter: u64) {
 }
 
 #[test]
-fn promise_sqlite_durable_keys_budgets_and_usage__all_three_survive_a_restart_on_the_same_file() {
+fn promise_sqlite_durable_keys_budgets_and_usage_all_three_survive_a_restart_on_the_same_file() {
     let scratch = Scratch::new("rc1-durable");
     let settings = scratch.settings();
     {
@@ -59,7 +59,7 @@ fn promise_sqlite_durable_keys_budgets_and_usage__all_three_survive_a_restart_on
 }
 
 #[test]
-fn promise_sqlite_durable_keys_budgets_and_usage__a_usage_counter_updated_after_a_restart_survives_the_next_one(
+fn promise_sqlite_durable_keys_budgets_and_usage_a_usage_counter_updated_after_a_restart_survives_the_next_one(
 ) {
     let scratch = Scratch::new("rc1-durable-update");
     let settings = scratch.settings();
@@ -91,7 +91,7 @@ fn promise_sqlite_durable_keys_budgets_and_usage__a_usage_counter_updated_after_
 }
 
 #[test]
-fn promise_sqlite_durable_keys_budgets_and_usage__the_state_lives_in_a_single_local_file() {
+fn promise_sqlite_durable_keys_budgets_and_usage_the_state_lives_in_a_single_local_file() {
     let scratch = Scratch::new("rc1-single-file");
     let settings = scratch.settings();
     {
