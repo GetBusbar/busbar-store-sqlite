@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Cases for `busbar-plugin-conformance` (format busbar.conformance.cases/1), run in CI against the built
+# Cases for the busbar-release runner `busbar-plugin-conformance` (crate crates/busbar-release-plugin-conformance; format busbar.conformance.cases/1), run in CI against the built
 # `busbar-store-sqlite-plugin` image (kind store). 
 format = "busbar.conformance.cases/1"
 kind = "store"
@@ -67,7 +67,7 @@ expect = "ok"
 # ---- the store suite ----
 
 # Every database is empty when it opens. {dir} is the runner's fresh scratch directory for each case
-# (busbar-plugin-conformance scenario.rs), so suite.0 and suite.1 never share a file. {instance} is the suite's own
+# (busbar-release crates/busbar-release-plugin-conformance scenario.rs), so suite.0 and suite.1 never share a file. {instance} is the suite's own
 # token: busbar-plugin-test suites/store.rs config_for replaces it with each suite instance's name (store-info,
 # store-8.2, ...) before every open, because "every case runs on its own instance, so the config must open an
 # empty dataset on every open". A fixed file name under {dir} is shared by all of a case's instances: the first one

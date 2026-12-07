@@ -1782,3 +1782,6 @@ fn file_uri_rw_never_creates_and_rwc_uses_the_decoded_path() {
 
 #[path = "rc1_promises.rs"]
 mod rc1_promises;
+
+#[path = "oss_promises.rs"]
+mod oss_promises;
