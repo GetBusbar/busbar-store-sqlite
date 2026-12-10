@@ -14,6 +14,7 @@
 //! the `f64` bits LE; TEXT and BLOB: the bytes; NULL: none. Values are what the 1.5.5 table holds, cell for
 //! cell; the store converts, clamps and groups nothing.
 
+use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::store as wire;
 
 /// The R0 table tags (IF §8.1 `R0_*`; SUMMARY's columns are in `migrate.rs`). This store writes no row under the
@@ -62,8 +63,33 @@ impl std::fmt::Debug for Cell<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Malformed;
 
-/// Append `cells` to `out`, each as one record.
-pub(crate) fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
+trait CellSink {
+    fn push_bytes(&mut self, bytes: &[u8]);
+    fn push_zeros(&mut self, count: usize);
+}
+
+impl CellSink for Vec<u8> {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn push_zeros(&mut self, count: usize) {
+        self.resize(self.len() + count, 0);
+    }
+}
+
+impl CellSink for SecureVec {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn push_zeros(&mut self, count: usize) {
+        const ZEROS: [u8; 8] = [0; 8];
+        self.extend_from_slice(&ZEROS[..count]);
+    }
+}
+
+fn encode_into<S: CellSink>(cells: &[Cell<'_>], out: &mut S) {
     for cell in cells {
         let scalar;
         let (kind, tail): (u32, &[u8]) = match cell {
@@ -80,14 +106,24 @@ pub(crate) fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
             Cell::Blob(bytes) => (wire::CELL_BLOB, bytes),
         };
         let len = 8 + tail.len();
-        out.extend_from_slice(&wire::CELL_RECORD.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
-        out.extend_from_slice(&kind.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(tail);
-        out.resize(out.len() + (8 - len % 8) % 8, 0);
+        out.push_bytes(&wire::CELL_RECORD.to_le_bytes());
+        out.push_bytes(&0u16.to_le_bytes());
+        out.push_bytes(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
+        out.push_bytes(&kind.to_le_bytes());
+        out.push_bytes(&0u32.to_le_bytes());
+        out.push_bytes(tail);
+        out.push_zeros((8 - len % 8) % 8);
     }
+}
+
+/// Append `cells` to `out`, each as one record.
+pub(crate) fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
+    encode_into(cells, out);
+}
+
+/// Append `cells` to `out`, wiping staged secret bytes when cleared or dropped.
+pub(crate) fn encode_secure(cells: &[Cell<'_>], out: &mut SecureVec) {
+    encode_into(cells, out);
 }
 
 /// An R0 key: the table `tag`, then the primary-key cells.
