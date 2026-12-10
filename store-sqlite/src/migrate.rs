@@ -762,6 +762,11 @@ fn write(
     let (mut emitted, mut digest) = ([0u64; TAGS], [0u8; 32]);
     let mut insert = c.prepare(INSERT_RECORD).map_err(store)?;
     convert(c, legacy, skip, &mut |tag, key, value| {
+        if !crate::engine::scan_row_fits(key.len(), value.len()) {
+            return Err(format!(
+                "UNKNOWN: R0 table {tag} row exceeds the scan reply limit; nothing was written"
+            ));
+        }
         insert
             .execute(params![IMPORT_NS.as_slice(), key, value])
             .map_err(store)?;
