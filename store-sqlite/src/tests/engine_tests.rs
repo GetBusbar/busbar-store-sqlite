@@ -1780,6 +1780,21 @@ fn file_uri_rw_never_creates_and_rwc_uses_the_decoded_path() {
     assert!(!location.create, "mode=rw, not `rw#prod`");
 }
 
+#[test]
+fn cold_db_maps_toobig_corrupt_and_constraint_codes() {
+    use busbar_plugin_sdk::fail::failed;
+    use rusqlite::{ffi, Error};
+
+    for (code, expected) in [
+        (ffi::SQLITE_TOOBIG, failed::F_LIMIT),
+        (ffi::SQLITE_CORRUPT, failed::F_INTERNAL),
+        (ffi::SQLITE_CONSTRAINT, failed::F_INTERNAL),
+    ] {
+        let fail = crate::cold::db(Error::SqliteFailure(ffi::Error::new(code), None));
+        assert_eq!(fail.code(), expected, "sqlite error code {code}");
+    }
+}
+
 #[path = "rc1_promises.rs"]
 mod rc1_promises;
 

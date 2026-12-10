@@ -419,3 +419,24 @@ fn the_schema_minimum_for_a_current_bag_is_max_out() {
         "the max_out minimum binds every bag that holds only the keys 1.6 reads"
     );
 }
+
+#[test]
+fn check_rejects_nul_bytes_and_paths_without_a_file_name() {
+    for raw in ["/tmp/a\0b.db", "file:/tmp/a\0b.db", "/", ".", "file:///"] {
+        assert_eq!(
+            crate::schema::parsed_path(std::path::Path::new(raw)).err(),
+            Some(crate::schema::Error::Unsupported),
+            "parsed_path: {raw:?}"
+        );
+        let bag = serde_json::json!({ "db_path": raw }).to_string();
+        let settings = settle(bag.as_bytes())
+            .expect("the bag itself settles")
+            .settings;
+        let fail = settings.check_location().expect_err("check refuses it");
+        assert_eq!(
+            fail.code(),
+            busbar_plugin_sdk::fail::refused::R_CONFIG,
+            "{raw:?}"
+        );
+    }
+}

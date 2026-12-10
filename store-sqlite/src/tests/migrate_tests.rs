@@ -763,3 +763,19 @@ fn a_foreign_meta_table_without_the_marker_columns_is_unknown() {
     assert!(refusal.starts_with("UNKNOWN"), "{refusal}");
     assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
 }
+
+#[test]
+fn an_empty_catalog_sqlite_file_with_nonzero_application_id_is_refused() {
+    let path = scratch(NO_CREDENTIALS).with_file_name("app-id.db");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA application_id = 12345; CREATE TABLE tmp(x); DROP TABLE tmp;")
+            .unwrap();
+    }
+    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    let before = std::fs::read(&path).unwrap();
+    let mut never = |_: u64| -> Result<(), String> { panic!("an unknown file asks no gate") };
+    let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
+    assert!(refusal.starts_with("UNKNOWN"), "{refusal}");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+}
