@@ -29,6 +29,17 @@ use crate::settings::Settings;
 /// Maximum encoded reply, shared with the door's declared answer bound (`max_out`).
 pub(crate) const OUT_MAX: usize = 16 << 20;
 
+/// Whether a single `(key, value)` row fits in a one-row scan page with continuation space.
+pub(crate) fn scan_row_fits(key_len: usize, value_len: usize) -> bool {
+    if key_len > OUT_MAX || value_len > OUT_MAX || u32::try_from(key_len).is_err() {
+        return false;
+    }
+    let done = room(std::mem::size_of::<wire::ScanDone>());
+    let row = room(std::mem::size_of::<wire::RowRec>() + key_len + value_len);
+    let next = room(key_len);
+    done + row + next <= OUT_MAX
+}
+
 /// A source of nonzero 16-byte identities (`h.random`).
 pub(crate) type Mint<'a> = &'a mut dyn FnMut() -> Result<[u8; 16], String>;
 
