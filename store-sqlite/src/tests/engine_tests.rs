@@ -1780,6 +1780,391 @@ fn file_uri_rw_never_creates_and_rwc_uses_the_decoded_path() {
     assert!(!location.create, "mode=rw, not `rw#prod`");
 }
 
+#[test]
+fn cold_db_maps_toobig_corrupt_and_constraint_codes() {
+    use busbar_plugin_sdk::fail::failed;
+    use rusqlite::{ffi, Error};
+
+    for (code, expected) in [
+        (ffi::SQLITE_TOOBIG, failed::F_LIMIT),
+        (ffi::SQLITE_CORRUPT, failed::F_INTERNAL),
+        (ffi::SQLITE_CONSTRAINT, failed::F_INTERNAL),
+    ] {
+        let fail = crate::cold::db(Error::SqliteFailure(ffi::Error::new(code), None));
+        assert_eq!(fail.code(), expected, "sqlite error code {code}");
+    }
+}
+
+#[cfg(feature = "golden")]
+fn test_cold_chain(prev: &[u8; 32], key: &[u8], value: &[u8]) -> Result<[u8; 32], String> {
+    use busbar_plugin_sdk::host_side::entry::guard_fixed;
+    use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
+
+    struct ChainHost;
+    impl HostCrypto for ChainHost {
+        fn crypto(r: &Req<'_>) -> CryptoOut {
+            CryptoOut::written(32, |out| {
+                for (i, byte) in r.data.iter().enumerate() {
+                    out[i % 32] = out[i % 32].wrapping_mul(31).wrapping_add(*byte);
+                }
+                Ok(())
+            })
+        }
+        fn random(out: &mut [u8]) -> Result<(), u32> {
+            out.fill(0x55);
+            Ok(())
+        }
+        fn hmac_sha256_parts(_: &[u8], _: &[&[u8]]) -> Result<[u8; 32], u32> {
+            Err(1)
+        }
+        fn digest_stream(_: u32) -> Result<Box<dyn StreamDigest>, u32> {
+            Err(1)
+        }
+    }
+
+    static HOST: busbar_plugin_sdk::host::Host = host::<ChainHost>();
+    guard_fixed(1, 0, &mut [], |_| {
+        crate::cold::chain(&HOST, prev, key, value)
+    })
+    .expect("entry guard")
+}
+
+#[cfg(not(feature = "golden"))]
+fn test_cold_chain(prev: &[u8; 32], key: &[u8], value: &[u8]) -> Result<[u8; 32], String> {
+    let mut out = *prev;
+    for (i, b) in key.iter().chain(value).enumerate() {
+        out[i % 32] = out[i % 32].wrapping_mul(31).wrapping_add(*b);
+    }
+    Ok(out)
+}
+
+#[test]
+fn end_to_end_migration_cold_chain_and_open_location_handoff() {
+    use busbar_plugin_sdk::host::{crypto_status, CryptoRet, Host, HostFns, RawLent};
+
+    extern "C" fn empty_crypto<'e>(
+        _ctx: busbar_plugin_sdk::host::Ctx<'e>,
+        _req: &busbar_plugin_sdk::host::CryptoReq<'_>,
+    ) -> CryptoRet<'e> {
+        CryptoRet {
+            status: crypto_status::OK,
+            _r: 0,
+            out: RawLent::EMPTY,
+        }
+    }
+
+    let unavailable_host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    assert!(crate::cold::random16(&unavailable_host)
+        .unwrap_err()
+        .starts_with("STORE:"));
+    assert!(crate::cold::chain(&unavailable_host, &[0; 32], b"k", b"v")
+        .unwrap_err()
+        .starts_with("STORE:"));
+    let empty_host = Host::new(
+        0,
+        HostFns {
+            crypto: Some(empty_crypto),
+            ..*unavailable_host.fns()
+        },
+    );
+    assert!(crate::cold::chain(&empty_host, &[0; 32], b"k", b"v")
+        .unwrap_err()
+        .starts_with("STORE:"));
+
+    let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
+    let dir = path.parent().expect("scratch parent").to_path_buf();
+    let settings = settle(
+        serde_json::json!({ "db_path": path })
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("settings")
+    .settings;
+    let location = match settings.location() {
+        Ok(loc) => loc,
+        Err(fail) => panic!("location failed: {fail:?}"),
+    };
+
+    let mut mint = identities();
+    let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| test_cold_chain(prev, key, value);
+    let arm = crate::migrate::run_location(
+        &location,
+        &mut crate::migrate::Env {
+            gate: &mut crate::migrate_tests::admit,
+            mint: &mut mint,
+            chain: &mut chain,
+        },
+        &crate::migrate_tests::quick(),
+    );
+    assert_eq!(arm, Ok(crate::migrate::Arm::Migrated));
+
+    let mut never_mint =
+        || -> Result<[u8; 16], String> { panic!("migrated store keeps its persisted identities") };
+    let e = match Engine::open_location(&settings, usize::MAX, &mut never_mint, &location) {
+        Ok(e) => e,
+        Err(fail) => panic!("open_location failed: {fail:?}"),
+    };
+    assert!(!e.memory);
+    {
+        let conn = e.connection();
+        assert_eq!(
+            conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            conn.query_row("PRAGMA journal_size_limit", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            67_108_864
+        );
+    }
+
+    let summary_key = crate::cells::key(crate::cells::table::SUMMARY, &[]);
+    let summary = read_at(&e, wire::IMPORT_NS, &[&summary_key], unguarded())
+        .expect("unguarded read")
+        .remove(0);
+    assert!(summary.is_some(), "SUMMARY row is readable via Engine");
+
+    let page = try_scan(&e, wire::IMPORT_NS, b"", None, None, 100, u64::MAX).expect("scan");
+    assert!(!page.rows.is_empty(), "IMPORT_NS rows scan cleanly");
+
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"post-migrate", b"ok")])),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(get(&e, b"post-migrate"), Some(b"ok".to_vec()));
+
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn nonzero_empty_catalog_fresh_init_and_corrupt_meta_invariants() {
+    let scratch = Scratch::new("meta-invariants");
+    let fresh_path = scratch.0.join("fresh-empty-catalog.db");
+    {
+        let c = rusqlite::Connection::open(&fresh_path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE tmp(x); DROP TABLE tmp; PRAGMA user_version = 0; PRAGMA application_id = 0;",
+        )
+        .unwrap();
+    }
+    assert!(std::fs::metadata(&fresh_path).unwrap().len() > 0);
+    let fresh_settings = settle(
+        serde_json::json!({ "db_path": fresh_path })
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("settings")
+    .settings;
+    let fresh_loc = match fresh_settings.location() {
+        Ok(loc) => loc,
+        Err(fail) => panic!("location failed: {fail:?}"),
+    };
+    let mut no_gate = |_: u64| -> Result<(), String> { panic!("fresh store asks no gate") };
+    let mut no_mint = || -> Result<[u8; 16], String> { panic!("fresh detect mints nothing") };
+    let mut no_chain =
+        |_: &[u8; 32], _: &[u8], _: &[u8]| -> Result<[u8; 32], String> { panic!("no chain") };
+    assert_eq!(
+        crate::migrate::run_location(
+            &fresh_loc,
+            &mut crate::migrate::Env {
+                gate: &mut no_gate,
+                mint: &mut no_mint,
+                chain: &mut no_chain,
+            },
+            &crate::migrate_tests::quick(),
+        ),
+        Ok(crate::migrate::Arm::Fresh)
+    );
+    let e = match Engine::open_location(&fresh_settings, usize::MAX, &mut identities(), &fresh_loc)
+    {
+        Ok(e) => e,
+        Err(fail) => panic!("open_location on non-zero empty catalog failed: {fail:?}"),
+    };
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"fresh", b"1")])),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(get(&e, b"fresh"), Some(b"1".to_vec()));
+    drop(e);
+
+    let cases: [(&str, &str); 6] = [
+        (
+            "zero-id",
+            "UPDATE meta SET value = zeroblob(16) WHERE key = 'dataset'",
+        ),
+        ("extra-meta", "INSERT INTO meta VALUES('extra', x'01')"),
+        (
+            "empty-origin-zero",
+            "UPDATE meta SET value = x'00' WHERE key = 'empty_origin'",
+        ),
+        (
+            "empty-origin-wide",
+            "UPDATE meta SET value = x'0102' WHERE key = 'empty_origin'",
+        ),
+        ("nonempty-store-revision", ""),
+        (
+            "physical-format-zero",
+            "UPDATE meta SET value = x'00000000' WHERE key = 'physical_format'",
+        ),
+    ];
+    for (label, sql) in cases {
+        let db = scratch.0.join(format!("{label}.db"));
+        let settings = settle(serde_json::json!({ "db_path": db }).to_string().as_bytes())
+            .expect("settings")
+            .settings;
+        match Engine::open(&settings, usize::MAX, &mut identities()) {
+            Ok(_) => {}
+            Err(fail) => panic!("{label} init failed: {fail:?}"),
+        }
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            if label == "nonempty-store-revision" {
+                let trigger_sql: String = c
+                    .query_row(
+                        "SELECT sql FROM sqlite_schema WHERE name='__busbar_freeze_insert_store_revision'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                c.execute_batch(
+                    "DROP TRIGGER \"__busbar_freeze_insert_store_revision\"; \
+                     INSERT INTO store_revision VALUES(0,0);",
+                )
+                .unwrap();
+                c.execute_batch(&trigger_sql).unwrap();
+            } else {
+                c.execute_batch(sql).unwrap();
+            }
+        }
+        let fail = match Engine::open(&settings, usize::MAX, &mut identities()) {
+            Err(fail) => fail,
+            Ok(_) => panic!("{label} should have been refused"),
+        };
+        assert_eq!(fail.code(), refused::R_VERSION, "{label}: {}", fail.text());
+        if label == "physical-format-zero" {
+            let mut never = |_: u64| -> Result<(), String> { panic!("no gate") };
+            let refusal = crate::migrate_tests::go(
+                db.to_str().unwrap(),
+                &mut never,
+                &crate::migrate_tests::quick(),
+            )
+            .unwrap_err();
+            assert!(refusal.starts_with("UNSUPPORTED:"), "{refusal}");
+        }
+    }
+}
+
+#[test]
+fn cells_round_trips_malformed_cases_and_u64_max_range_delete() {
+    use crate::cells::{self, Cell, Malformed};
+    use busbar_plugin_sdk::secure::SecureVec;
+
+    let sample = [
+        Cell::Null,
+        Cell::Int(-42),
+        Cell::Real(1.25_f64.to_bits()),
+        Cell::Real(f64::NAN.to_bits()),
+        Cell::Text("hello"),
+        Cell::Blob(&[0, 1, 2, 255]),
+        Cell::Blob(&[]),
+    ];
+    let encoded = cells::value(&sample);
+    let mut secure = SecureVec::new();
+    cells::encode_secure(&sample, &mut secure);
+    assert_eq!(secure.as_slice(), encoded.as_slice());
+
+    let decoded = cells::decode(&encoded).expect("valid cells");
+    assert_eq!(decoded.len(), sample.len());
+    for (got, want) in decoded.iter().zip(sample.iter()) {
+        match (got, want) {
+            (Cell::Null, Cell::Null) => {}
+            (Cell::Int(a), Cell::Int(b)) => assert_eq!(a, b),
+            (Cell::Real(a), Cell::Real(b)) => assert_eq!(a, b),
+            (Cell::Text(a), Cell::Text(b)) => assert_eq!(a, b),
+            (Cell::Blob(a), Cell::Blob(b)) => assert_eq!(a, b),
+            other => panic!("cell mismatch: {other:?}"),
+        }
+    }
+
+    let mut bad_pad = cells::value(&[Cell::Text("a")]);
+    *bad_pad.last_mut().unwrap() = 1;
+
+    let mut wrong_tag = cells::value(&[Cell::Null]);
+    wrong_tag[0] ^= 1;
+
+    let mut nonzero_rec_reserved = cells::value(&[Cell::Null]);
+    nonzero_rec_reserved[2] = 1;
+
+    let mut short_len = cells::value(&[Cell::Null]);
+    short_len[4..8].copy_from_slice(&7u32.to_le_bytes());
+
+    let mut nonzero_cell_reserved = cells::value(&[Cell::Null]);
+    nonzero_cell_reserved[12] = 1;
+
+    let mut null_with_tail = cells::value(&[Cell::Blob(&[1])]);
+    null_with_tail[8..12].copy_from_slice(&wire::CELL_NULL.to_le_bytes());
+
+    let mut short_int = cells::value(&[Cell::Blob(&[1, 2, 3, 4])]);
+    short_int[8..12].copy_from_slice(&wire::CELL_INT.to_le_bytes());
+
+    let mut short_real = cells::value(&[Cell::Blob(&[1, 2, 3, 4])]);
+    short_real[8..12].copy_from_slice(&wire::CELL_REAL.to_le_bytes());
+
+    let mut bad_utf8 = cells::value(&[Cell::Blob(&[0xff])]);
+    bad_utf8[8..12].copy_from_slice(&wire::CELL_TEXT.to_le_bytes());
+
+    let mut unknown_kind = cells::value(&[Cell::Null]);
+    unknown_kind[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let truncated_body = &encoded[..encoded.len() - 1];
+    for malformed in [
+        &[0u8; 4][..],
+        &wrong_tag,
+        &nonzero_rec_reserved,
+        &short_len,
+        truncated_body,
+        &bad_pad,
+        &nonzero_cell_reserved,
+        &null_with_tail,
+        &short_int,
+        &short_real,
+        &bad_utf8,
+        &unknown_kind,
+    ] {
+        assert_eq!(cells::visit(malformed, |_| {}).err(), Some(Malformed));
+    }
+
+    let e = engine();
+    assert_eq!(
+        code(
+            &e,
+            &candidate(1, 1, vec![put(b"pre", b"0"), put(b"pre1", b"1")])
+        ),
+        wire::COMMIT_APPLIED
+    );
+    let mut range_max = candidate(2, 2, vec![Mutation::Range(NS, b"pre".to_vec(), u64::MAX)]);
+    range_max.slot = 1;
+    assert_eq!(code(&e, &range_max), wire::COMMIT_APPLIED);
+    assert_eq!(get(&e, b"pre"), Some(b"0".to_vec()));
+    assert_eq!(get(&e, b"pre1"), Some(b"1".to_vec()));
+    assert_eq!(scan(&e, b"", None, 10).generation, 2);
+}
+
 #[path = "rc1_promises.rs"]
 mod rc1_promises;
 

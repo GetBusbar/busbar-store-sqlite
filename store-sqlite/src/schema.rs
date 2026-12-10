@@ -31,26 +31,27 @@ const REVISION_BARRIER: &str = include_str!("../tests/fixtures/store_revision.sq
 pub(crate) const IDENTITY_KEYS: [&str; 3] = ["dataset", "atomic_domain", "clock_authority"];
 const BARRIER_VERBS: [&str; 3] = ["INSERT", "UPDATE", "DELETE"];
 
-const CATALOGUE_BYTES: usize = 1024 * 1024;
+pub(crate) const CATALOGUE_BYTES: usize = 1024 * 1024;
+pub(crate) const CATALOGUE_MAX_OBJECTS: usize = 256;
 
 /// Why a file cannot be classified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Error {
-    Busy,
+    Busy(String),
     Unsupported,
     Corrupt,
     Bounds,
-    Unavailable,
+    Unavailable(String),
     Changed,
 }
 
 fn sql<T>(value: rusqlite::Result<T>) -> Result<T, Error> {
     value.map_err(|e| match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-            Error::Busy
+            Error::Busy(format!("sqlite: {e}"))
         }
         // SQLite itself failed; anything else (no row, a value of the wrong type) is what the file holds.
-        Some(_) => Error::Unavailable,
+        Some(_) => Error::Unavailable(format!("sqlite: {e}")),
         None => Error::Corrupt,
     })
 }
@@ -84,7 +85,7 @@ fn catalogue(c: &Connection) -> Result<Vec<Object>, Error> {
                     + item.sql.as_ref().map_or(0, String::len),
             )
             .ok_or(Error::Bounds)?;
-        if used > CATALOGUE_BYTES || out.len() == 256 {
+        if used > CATALOGUE_BYTES || out.len() == CATALOGUE_MAX_OBJECTS {
             return Err(Error::Bounds);
         }
         out.push(item);
@@ -117,6 +118,23 @@ pub(crate) fn uninitialized(c: &Connection) -> Result<bool, Error> {
     Ok(version == 0 && application == 0)
 }
 
+/// Writes the native identity keys and `physical_format` marker into `meta`.
+pub(crate) fn insert_meta(c: &Connection, ids: &[[u8; 16]; 3]) -> rusqlite::Result<()> {
+    let format = PHYSICAL_VERSION.to_le_bytes();
+    for (key, value) in [
+        (IDENTITY_KEYS[0], ids[0].as_slice()),
+        (IDENTITY_KEYS[1], ids[1].as_slice()),
+        (IDENTITY_KEYS[2], ids[2].as_slice()),
+        ("physical_format", format.as_slice()),
+    ] {
+        c.execute(
+            "INSERT INTO meta VALUES(?1,?2)",
+            rusqlite::params![key, value],
+        )?;
+    }
+    Ok(())
+}
+
 /// Whether the file is exactly this build's schema: the three tables, the barrier and its meta rows. A migrated
 /// store keeps its 1.5.5 tables as `busbar155_*`, the rollback source (MIGRATE-ON-BOOT §5); the checks ignore
 /// them and their indexes and triggers.
@@ -140,7 +158,7 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
         return Ok(false);
     }
     let count: i64 = sql(c.query_row("SELECT count(*) FROM meta", [], |r| r.get(0)))?;
-    if count != 5 {
+    if usize::try_from(count).ok() != Some(IDENTITY_KEYS.len() + 2) {
         return Ok(false);
     }
     for key in IDENTITY_KEYS {
@@ -162,7 +180,7 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
         return Err(Error::Unsupported);
     }
     let tag: Vec<u8> = sql(c.query_row(
-        "SELECT value FROM meta WHERE key='empty_origin'",
+        "SELECT value FROM meta WHERE key='empty_origin' AND typeof(value)='blob' AND length(value)=1",
         [],
         |r| r.get(0),
     ))?;
@@ -205,7 +223,10 @@ pub(crate) struct Location {
 /// (decoded, not yet made absolute); `:memory:` and its URI spellings answer `:memory:` and `true` (nothing to resolve). `check` refuses with this.
 pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
     let mut create = true;
-    let text = input.to_str().ok_or(Error::Unsupported)?;
+    let text = input
+        .to_str()
+        .filter(|s| !s.contains('\0'))
+        .ok_or(Error::Unsupported)?;
     if text == ":memory:" {
         return Ok((
             Location {
@@ -285,8 +306,11 @@ pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
     } else {
         input.to_owned()
     };
-    // `file:` with no name names no file on any host (open could only refuse it).
-    if path.as_os_str().is_empty() {
+    // `file:` with no name, or a path without a file name, names no file on any host (open could only refuse it).
+    if path.as_os_str().is_empty()
+        || path.to_str().is_none_or(|s| s.contains('\0'))
+        || path.file_name().is_none()
+    {
         return Err(Error::Unsupported);
     }
     Ok((Location { path, create }, false))
@@ -299,7 +323,8 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
     }
     let Location { path, create } = location;
     let path = if path.exists() {
-        path.canonicalize().map_err(|_| Error::Unavailable)?
+        path.canonicalize()
+            .map_err(|e| Error::Unavailable(e.to_string()))?
     } else {
         let parent = path
             .parent()
@@ -307,7 +332,7 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
             .unwrap_or_else(|| Path::new("."));
         parent
             .canonicalize()
-            .map_err(|_| Error::Unavailable)?
+            .map_err(|e| Error::Unavailable(e.to_string()))?
             .join(path.file_name().ok_or(Error::Unsupported)?)
     };
     Ok(Location { path, create })

@@ -107,8 +107,17 @@ impl Drop for Reused<'_> {
         let s = &mut *self.0;
         s.page.clear();
         s.rows.clear();
+        if s.rows.capacity() > 4096 {
+            s.rows.shrink_to(4096);
+        }
         s.advances.clear();
+        if s.advances.capacity() > 4096 {
+            s.advances.shrink_to(4096);
+        }
         s.bound.clear();
+        if s.bound.capacity() > 65_536 {
+            s.bound.shrink_to(65_536);
+        }
     }
 }
 
@@ -214,12 +223,15 @@ fn corrupt() -> Fail {
     Fail::failed_because(failed::F_INTERNAL, "sqlite store state is inconsistent")
 }
 
-/// A catalogue or meta read that failed while a file is classified or initialised: contention is F_BUSY, anything
-/// else the backend being unavailable. It is never evidence about what the file holds.
+/// A catalogue or meta read that failed while a file is classified or initialised: preserves SQLite
+/// diagnostics for Busy/Unavailable, maps Corrupt to F_INTERNAL and Bounds to F_LIMIT.
 fn unread(e: schema::Error) -> Fail {
     match e {
-        schema::Error::Busy => Fail::failed(failed::F_BUSY),
-        _ => Fail::failed_because(
+        schema::Error::Busy(text) => Fail::failed_because(failed::F_BUSY, text),
+        schema::Error::Unavailable(text) => Fail::failed_because(failed::F_UNAVAILABLE, text),
+        schema::Error::Corrupt => corrupt(),
+        schema::Error::Bounds => limit(),
+        schema::Error::Unsupported | schema::Error::Changed => Fail::failed_because(
             failed::F_UNAVAILABLE,
             "the SQLite catalogue or meta rows could not be read or written",
         ),
@@ -533,15 +545,7 @@ impl Engine {
                 *id = mint().map_err(|e| Fail::failed_because(failed::F_UNAVAILABLE, e))?;
             }
             tx.execute_batch(schema::DDL).map_err(db)?;
-            for (key, v) in [
-                ("dataset", ids[0].as_slice()),
-                ("atomic_domain", ids[1].as_slice()),
-                ("clock_authority", ids[2].as_slice()),
-                ("physical_format", &PHYSICAL_VERSION.to_le_bytes()),
-            ] {
-                tx.execute("INSERT INTO meta VALUES(?1,?2)", params![key, v])
-                    .map_err(db)?;
-            }
+            schema::insert_meta(&tx, &ids).map_err(db)?;
             schema::install_empty_origin(&tx).map_err(unread)?;
             ids
         } else {
@@ -549,7 +553,7 @@ impl Engine {
                 "UNKNOWN: not a canonical SQLite dataset of this build; nothing was written";
             // A read that failed is a failure of this file, not evidence that it is foreign.
             let current = schema::current_schema(&tx).map_err(|e| match e {
-                schema::Error::Busy | schema::Error::Unavailable => unread(e),
+                schema::Error::Busy(_) | schema::Error::Unavailable(_) => unread(e),
                 _ => unknown(FOREIGN),
             })?;
             if !current {
@@ -589,6 +593,10 @@ impl Engine {
                 |r| r.get(0),
             )
             .map_err(db)?;
+        if !memory {
+            c.execute_batch("PRAGMA journal_size_limit = 67108864;")
+                .map_err(db)?;
+        }
         c.execute_batch("PRAGMA synchronous=FULL").map_err(db)?;
         let sync: i64 = c
             .query_row("PRAGMA synchronous", [], |r| r.get(0))
@@ -676,6 +684,9 @@ impl Engine {
     pub(crate) fn clock_rec(&self, dataset: [u8; 16]) -> Result<wire::ClockRec, Fail> {
         self.bind(dataset)?;
         let c = self.guard()?;
+        if !c.is_autocommit() {
+            run(&c, "ROLLBACK").map_err(db)?;
+        }
         Ok(wire::ClockRec {
             observed_at: Self::now(&c)?,
             authority: self.authority,
