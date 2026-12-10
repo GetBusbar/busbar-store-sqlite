@@ -779,3 +779,31 @@ fn an_empty_catalog_sqlite_file_with_nonzero_application_id_is_refused() {
     assert!(refusal.starts_with("UNKNOWN"), "{refusal}");
     assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
 }
+
+#[test]
+fn a_hot_rollback_journal_is_recovered_during_migration() {
+    let src = scratch(RECOVERABLE);
+    let src_journal = PathBuf::from(format!("{}-journal", src.display()));
+    let conn = Connection::open(&src).unwrap();
+    assert_eq!(
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "delete"
+    );
+    conn.execute_batch("BEGIN EXCLUSIVE; UPDATE store_revision SET revision = 999 WHERE id = 0;")
+        .unwrap();
+    assert!(
+        src_journal.exists() && std::fs::metadata(&src_journal).unwrap().len() > 0,
+        "SQLite must write a non-empty hot rollback journal on disk during the open exclusive tx"
+    );
+
+    let dst = scratch(RECOVERABLE);
+    let dst_journal = PathBuf::from(format!("{}-journal", dst.display()));
+    std::fs::copy(&src, &dst).unwrap();
+    std::fs::copy(&src_journal, &dst_journal).unwrap();
+    drop(conn);
+
+    assert_eq!(go(path_text(&dst), &mut admit, &quick()), Ok(Arm::Migrated));
+    assert!(!import(&dst).is_empty());
+}

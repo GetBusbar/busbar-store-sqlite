@@ -440,3 +440,41 @@ fn check_rejects_nul_bytes_and_paths_without_a_file_name() {
         );
     }
 }
+
+#[test]
+fn check_and_location_reject_negative_uri_cases() {
+    for uri in [
+        "file:/tmp/a%00b.db",
+        "file:/tmp/a%2",
+        "file:/tmp/a%ZZb.db",
+        "file:/tmp/a%FFb.db",
+        "file://otherhost/tmp/a.db",
+        "file:/tmp/a.db?readonly",
+        "file:/tmp/a.db?mode=rw&mode=rwc",
+    ] {
+        assert_eq!(
+            crate::schema::parsed_path(std::path::Path::new(uri)).err(),
+            Some(crate::schema::Error::Unsupported),
+            "parsed_path: {uri}"
+        );
+        let bag = serde_json::json!({ "db_path": uri }).to_string();
+        let settings = settle(bag.as_bytes())
+            .expect("the bag itself settles")
+            .settings;
+        let check_fail = settings.check_location().expect_err("check refuses it");
+        assert_eq!(
+            check_fail.code(),
+            busbar_plugin_sdk::fail::refused::R_CONFIG,
+            "check_location: {uri}"
+        );
+        let loc_fail = match settings.location() {
+            Err(fail) => fail,
+            Ok(_) => panic!("location unexpectedly accepted {uri}"),
+        };
+        assert_eq!(
+            loc_fail.code(),
+            busbar_plugin_sdk::fail::refused::R_CONFIG,
+            "location: {uri}"
+        );
+    }
+}
