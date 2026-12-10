@@ -8,6 +8,7 @@
 //! `busbar155_*`, the stub, the marker, COMMIT. A kill before COMMIT leaves the file as it was.
 
 use crate::cells::{self, table, Cell};
+use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::store::IMPORT_NS;
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -16,8 +17,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::schema::{
-    quoted, IDENTITY_KEYS, PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION,
-    SLOT_ERA_VERSION,
+    quoted, CATALOGUE_BYTES, CATALOGUE_MAX_OBJECTS, PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL,
+    RECEIPT_ERA_VERSION, SLOT_ERA_VERSION,
 };
 
 /// One step of the SUMMARY digest chain: the chain value, then a row's key and value, to the next value.
@@ -91,6 +92,7 @@ const ROWS: [(u8, &str, &str, &str); 4] = [
 const BOOKKEEPING: &str = "store_meta";
 const INSERT_RECORD: &str = "INSERT INTO records VALUES(?1,?2,?3)";
 const LEGACY_VERSION: i64 = 6;
+const MIGRATED_USER_VERSION: i64 = LEGACY_VERSION + 1;
 
 /// One 1.5.5 table copied as legacy rows: its name, its columns in table order, its primary-key columns.
 struct Legacy {
@@ -126,20 +128,26 @@ fn reference() -> Result<Connection, String> {
     Ok(m)
 }
 
+struct LegacySchema {
+    tables: Vec<String>,
+    legacy: Vec<Legacy>,
+}
+
 /// The 1.5.5 tables copied as legacy rows: every table of the schema that no core-kind tag reads and that is not
 /// the store's bookkeeping, with its columns and primary key from the schema itself (the store gives no column a
 /// meaning). A table without a primary key has no stable row identity and is refused.
-fn legacy_tables() -> Result<Vec<Legacy>, String> {
+fn legacy_tables() -> Result<LegacySchema, String> {
     let m = reference()?;
-    let mut out = Vec::new();
-    for name in schema_tables(&m)? {
+    let tables = schema_tables(&m)?;
+    let mut legacy = Vec::new();
+    for name in &tables {
         if name == BOOKKEEPING || ROWS.iter().any(|r| r.1 == name) {
             continue;
         }
         let info: Vec<(String, i64)> = m
             .prepare("SELECT name,pk FROM pragma_table_info(?1) ORDER BY cid")
             .and_then(|mut st| {
-                st.query_map([&name], |r| Ok((r.get(0)?, r.get(1)?)))?
+                st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect()
             })
             .map_err(store)?;
@@ -155,14 +163,14 @@ fn legacy_tables() -> Result<Vec<Legacy>, String> {
                 "UNKNOWN: the 1.5.5 table `{name}` has no legacy role; nothing was written"
             ));
         };
-        out.push(Legacy {
+        legacy.push(Legacy {
             primary: keyed.into_iter().map(|c| c.0.clone()).collect(),
             columns: info.into_iter().map(|c| c.0).collect(),
             role,
-            name,
+            name: name.clone(),
         });
     }
-    Ok(out)
+    Ok(LegacySchema { tables, legacy })
 }
 
 const LIVE: &str = "LIVE_WRITER: another process holds this SQLite file open (a running busbar \
@@ -204,13 +212,8 @@ pub(crate) fn run_location(
                 ))
             }
         }
-        // Detect and the count run on a read-only connection, closed before the probe.
-        let found = open(file, OpenFlags::SQLITE_OPEN_READ_ONLY, hooks.busy).and_then(|c| {
-            match detect(&c)? {
-                Some(arm) => Ok(Ok(arm)),
-                None => recoverable(&c).map(Err),
-            }
-        });
+        // Detect and the count run inside one read transaction, closed before the probe.
+        let found = inspect_file(file, hooks.busy);
         let done = match found {
             Ok(Ok(arm)) => return Ok(arm),
             Ok(Err(n0)) => {
@@ -260,9 +263,94 @@ fn open(file: &Path, flags: OpenFlags, busy: Duration) -> Result<Connection, Str
     Ok(c)
 }
 
+enum InspectError {
+    ReadonlyRollback(rusqlite::Error),
+    Message(String),
+}
+
+impl InspectError {
+    fn into_string(self) -> String {
+        match self {
+            Self::ReadonlyRollback(e) => store(e),
+            Self::Message(s) => s,
+        }
+    }
+}
+
+impl From<String> for InspectError {
+    fn from(s: String) -> Self {
+        Self::Message(s)
+    }
+}
+
+fn inspect_sql(e: rusqlite::Error) -> InspectError {
+    match e {
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
+        {
+            InspectError::ReadonlyRollback(e)
+        }
+        other => InspectError::Message(store(other)),
+    }
+}
+
+fn inspect_file(file: &Path, busy: Duration) -> Result<Result<Arm, u64>, String> {
+    let mut c = open(file, OpenFlags::SQLITE_OPEN_READ_ONLY, busy)?;
+    match inspect_tx(&mut c) {
+        Err(InspectError::ReadonlyRollback(_)) => {
+            drop(c);
+            let mut rw = open(file, OpenFlags::SQLITE_OPEN_READ_WRITE, busy)?;
+            inspect_tx(&mut rw).map_err(InspectError::into_string)
+        }
+        other => other.map_err(InspectError::into_string),
+    }
+}
+
+fn inspect_tx(c: &mut Connection) -> Result<Result<Arm, u64>, InspectError> {
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(inspect_sql)?;
+    let found = match detect_raw(&tx)? {
+        Some(arm) => Ok(arm),
+        None => Err(recoverable_raw(&tx)?),
+    };
+    tx.finish().map_err(inspect_sql)?;
+    Ok(found)
+}
+
+fn schema_names(c: &Connection) -> Result<Vec<String>, InspectError> {
+    let mut st = c
+        .prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 257")
+        .map_err(inspect_sql)?;
+    let mut rows = st.query([]).map_err(inspect_sql)?;
+    let mut names = Vec::new();
+    let mut used = 0usize;
+    while let Some(row) = rows.next().map_err(inspect_sql)? {
+        let name: String = row.get(0).map_err(inspect_sql)?;
+        used = used.checked_add(name.len()).ok_or_else(|| {
+            InspectError::Message(
+                "UNKNOWN: this SQLite file's schema exceeds the catalogue bound; nothing was written"
+                    .into(),
+            )
+        })?;
+        if used > CATALOGUE_BYTES || names.len() == CATALOGUE_MAX_OBJECTS {
+            return Err(InspectError::Message(
+                "UNKNOWN: this SQLite file's schema exceeds the catalogue bound; nothing was written"
+                    .into(),
+            ));
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
 /// The marker verdict, then the 1.5.5 detect: `Some` for current and fresh, `None` for a 1.5.5
 /// store to migrate; every other state refuses with its word, nothing written.
 fn detect(c: &Connection) -> Result<Option<Arm>, String> {
+    detect_raw(c).map_err(InspectError::into_string)
+}
+
+fn detect_raw(c: &Connection) -> Result<Option<Arm>, InspectError> {
     let marker = c.query_row(
         "SELECT value FROM meta WHERE key='physical_format'",
         [],
@@ -273,10 +361,10 @@ fn detect(c: &Connection) -> Result<Option<Arm>, String> {
     );
     let unsupported = match marker {
         Ok(Some(n)) if n == PHYSICAL_VERSION => return Ok(Some(Arm::Current)),
-        Ok(Some(n)) if n > PHYSICAL_VERSION => return Err(format!("NEWER: this store was written by a newer busbar (store format {n}, this build reads {PHYSICAL_VERSION}); start that busbar, or restore the backup taken before it")),
+        Ok(Some(n)) if n > PHYSICAL_VERSION => return Err(InspectError::Message(format!("NEWER: this store was written by a newer busbar (store format {n}, this build reads {PHYSICAL_VERSION}); start that busbar, or restore the backup taken before it"))),
         Ok(Some(n)) if n == RECEIPT_ERA_VERSION || n == SLOT_ERA_VERSION => Some((n, RECEIPT_ERA_REFUSAL)),
         Ok(Some(n)) => Some((n, "from a pre-release busbar 1.6 build")),
-        Ok(None) => return Err("UNKNOWN: the native marker `meta.physical_format` is not a 4-byte store format; nothing was written".into()),
+        Ok(None) => return Err(InspectError::Message("UNKNOWN: the native marker `meta.physical_format` is not a 4-byte store format; nothing was written".into())),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         // No `meta` table, or a foreign one without these columns: no marker (the 1.5.5 detect decides).
         // (rusqlite reports a statement the engine will not prepare as `SqlInputError`, else `SqliteFailure`.)
@@ -284,51 +372,75 @@ fn detect(c: &Connection) -> Result<Option<Arm>, String> {
             rusqlite::Error::SqliteFailure(_, Some(m))
             | rusqlite::Error::SqlInputError { msg: m, .. },
         ) if m.starts_with("no such table") || m.starts_with("no such column") => None,
-        Err(e) => return Err(store(e)),
+        Err(e) => return Err(inspect_sql(e)),
     };
     if let Some((n, why)) = unsupported {
-        return Err(format!(
+        return Err(InspectError::Message(format!(
             "UNSUPPORTED: store format {n}, {why}; restore the 1.5.5 backup and upgrade again"
-        ));
+        )));
     }
     let version: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(store)?;
-    let names: Vec<String> = c
-        .prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")
-        .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
-        .map_err(store)?;
+        .map_err(inspect_sql)?;
+    let application_id: i64 = c
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .map_err(inspect_sql)?;
+    let names = schema_names(c)?;
     match version {
-        0 if names.is_empty() => Ok(Some(Arm::Fresh)),
+        0 if names.is_empty() && application_id == 0 => Ok(Some(Arm::Fresh)),
+        0 if names.is_empty() => Err(InspectError::Message(format!(
+            "UNKNOWN: this SQLite file holds no busbar store this build knows (user_version {version}, application_id {application_id}, no native marker); nothing was written"
+        ))),
         LEGACY_VERSION => {
-            let reference = reference().and_then(|m| structure(&m).map_err(store))?;
-            let found = structure(c).map_err(store)?;
+            let reference = structure(&reference()?)?;
+            let found = structure(c)?;
             let at = found.iter().zip(&reference).position(|(a, b)| a != b);
             let at = at.unwrap_or(found.len().min(reference.len()));
             match found.get(at).or_else(|| reference.get(at)) {
                 None => Ok(None),
-                Some((name, _)) => Err(format!("UNKNOWN: this sqlite store says schema v6, but its structure differs from busbar 1.5.5's at `{name}`; nothing was written")),
+                Some((name, _)) => Err(InspectError::Message(format!("UNKNOWN: this sqlite store says schema v6, but its structure differs from busbar 1.5.5's at `{name}`; nothing was written"))),
             }
         }
-        1..=4 if names.iter().any(|n| DROPPED_BY_155.split(' ').any(|d| d == n)) => Err(format!(
+        1..=4 if names.iter().any(|n| DROPPED_BY_155.split(' ').any(|d| d == n)) => Err(InspectError::Message(format!(
             "UNSUPPORTED: this sqlite store is schema v{version}, from before busbar 1.5.0. \
              busbar 1.5.5 deletes these tables when it opens the file, and 1.6.0 cannot read \
              them, so 'upgrade to 1.5.5 first' would erase this data. Back up the file now and \
              export what you need with your own tools; then start 1.5.5 on it, or start 1.6.0 \
              on a new store"
-        )),
-        1..=5 => Err(format!("UNSUPPORTED: sqlite schema v{version} is busbar 1.5.0-1.5.4: start 1.5.5 once on this file, stop it, then start 1.6.0")),
-        _ => Err(format!("UNKNOWN: this SQLite file holds no busbar store this build knows (user_version {version}, no native marker); nothing was written")),
+        ))),
+        1..=5 => Err(InspectError::Message(format!("UNSUPPORTED: sqlite schema v{version} is busbar 1.5.0-1.5.4: start 1.5.5 once on this file, stop it, then start 1.6.0"))),
+        _ => Err(InspectError::Message(format!("UNKNOWN: this SQLite file holds no busbar store this build knows (user_version {version}, no native marker); nothing was written"))),
     }
 }
 
 /// The 1.5.5 structure fingerprint (§A5 sqlite): per object, by type and name, its kind, table and
 /// canonical SQL, then the rows of its catalog pragmas.
-fn structure(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    let objects: Vec<(String, String, String, String)> = c
-        .prepare("SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type,name")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+fn structure(c: &Connection) -> Result<Vec<(String, String)>, InspectError> {
+    let mut st = c
+        .prepare("SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type,name LIMIT 257")
+        .map_err(inspect_sql)?;
+    let mut rows = st.query([]).map_err(inspect_sql)?;
+    let mut objects = Vec::new();
+    let mut used = 0usize;
+    while let Some(row) = rows.next().map_err(inspect_sql)? {
+        let kind: String = row.get(0).map_err(inspect_sql)?;
+        let name: String = row.get(1).map_err(inspect_sql)?;
+        let table: String = row.get(2).map_err(inspect_sql)?;
+        let sql: String = row.get(3).map_err(inspect_sql)?;
+        used = used
+            .checked_add(kind.len() + name.len() + table.len() + sql.len())
+            .ok_or_else(|| {
+                InspectError::Message(
+                    "UNKNOWN: this SQLite file's schema exceeds the catalogue bound; nothing was written".into(),
+                )
+            })?;
+        if used > CATALOGUE_BYTES || objects.len() == CATALOGUE_MAX_OBJECTS {
+            return Err(InspectError::Message(
+                "UNKNOWN: this SQLite file's schema exceeds the catalogue bound; nothing was written".into(),
+            ));
+        }
+        objects.push((kind, name, table, sql));
+    }
     let mut out = Vec::with_capacity(objects.len());
     for (kind, name, table, sql) in objects {
         let mut text = format!("{kind} {table} {}", canonical(&sql));
@@ -338,13 +450,15 @@ fn structure(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
             _ => &[],
         };
         for pragma in pragmas {
-            let mut st = c.prepare(&format!("SELECT * FROM pragma_{pragma}(?1)"))?;
+            let mut st = c
+                .prepare(&format!("SELECT * FROM pragma_{pragma}(?1)"))
+                .map_err(inspect_sql)?;
             let n = st.column_count();
-            let mut rows = st.query([&name])?;
-            while let Some(row) = rows.next()? {
+            let mut rows = st.query([&name]).map_err(inspect_sql)?;
+            while let Some(row) = rows.next().map_err(inspect_sql)? {
                 text.push('\n');
                 for i in 0..n {
-                    let _ = write!(text, "{:?}|", row.get_ref(i)?);
+                    let _ = write!(text, "{:?}|", row.get_ref(i).map_err(inspect_sql)?);
                 }
             }
         }
@@ -409,11 +523,15 @@ fn quoted_end(s: &str, close: char) -> usize {
 }
 
 /// The 1.5.5 credential rows whose secret is recoverable, in the store's own encoding (§5).
-fn recoverable(c: &Connection) -> Result<u64, String> {
+fn recoverable_raw(c: &Connection) -> Result<u64, InspectError> {
     let sql = "SELECT count(*) FROM credentials WHERE secret_form = 'recoverable'";
     c.query_row(sql, [], |r| r.get(0))
         .map(i64::unsigned_abs)
-        .map_err(store)
+        .map_err(inspect_sql)
+}
+
+fn recoverable(c: &Connection) -> Result<u64, String> {
+    recoverable_raw(c).map_err(InspectError::into_string)
 }
 
 /// The journal-mode probe, the live-writer check and lock in one: a running 1.5.5 holds the file
@@ -453,12 +571,13 @@ fn transact(
         (env.gate)(n1)?;
     }
     step(hooks, "convert")?;
-    let legacy = legacy_tables()?;
+    let schema_ref = legacy_tables()?;
+    let legacy = &schema_ref.legacy;
     conn.execute_batch(crate::schema::DDL).map_err(store)?;
-    let (emitted, digest) = write(conn, &legacy, hooks.skip, &mut *env.chain)?;
+    let (emitted, digest) = write(conn, legacy, hooks.skip, &mut *env.chain)?;
     (hooks.after_convert)(conn);
     step(hooks, "verify")?;
-    let source = verify(conn, &legacy, &emitted)?;
+    let source = verify(conn, legacy, &emitted)?;
     // SUMMARY: the versions, then per tag 1..=LAST `source_rows`, `emitted`, `consumed` (0); the headless cells
     // (none: the store groups nothing), `ignored` (0) and the digest.
     let mut summary = vec![
@@ -474,25 +593,31 @@ fn transact(
     conn.execute(INSERT_RECORD, params![IMPORT_NS.as_slice(), key, value])
         .map_err(store)?;
     step(hooks, "poison")?;
-    for name in schema_tables(&reference()?)? {
-        let rename = format!("ALTER TABLE {name} RENAME TO busbar155_{name}");
+    for name in &schema_ref.tables {
+        let rename = format!(
+            "ALTER TABLE {} RENAME TO {}",
+            quoted(name),
+            quoted(&format!("busbar155_{name}"))
+        );
         conn.execute_batch(&rename).map_err(store)?;
     }
     // The stub is this store's empty-origin barrier, as a fresh store has it: 1.5.5's
     // `store_revision` with triggers that abort every write, so 1.5.5's open fails at its seed.
-    crate::schema::install_empty_origin(conn).map_err(|e| {
-        format!("STORE: the 1.5.5 stub was not written ({e:?}); nothing was written")
+    crate::schema::install_empty_origin(conn).map_err(|e| match e {
+        crate::schema::Error::Busy(_) => LIVE.to_owned(),
+        crate::schema::Error::Changed => {
+            "UNKNOWN: the SQLite store schema changed during migration; nothing was written"
+                .to_owned()
+        }
+        other => format!("STORE: the 1.5.5 stub was not written ({other:?}); nothing was written"),
     })?;
     step(hooks, "record")?;
-    let mut meta = vec![("physical_format", PHYSICAL_VERSION.to_le_bytes().to_vec())];
-    for key in IDENTITY_KEYS {
-        meta.push((key, (env.mint)()?.to_vec()));
+    let mut ids = [[0; 16]; 3];
+    for id in &mut ids {
+        *id = (env.mint)()?;
     }
-    for (key, value) in meta {
-        let insert = conn.execute("INSERT INTO meta VALUES(?1,?2)", params![key, value]);
-        insert.map_err(store)?;
-    }
-    conn.execute_batch("PRAGMA user_version = 7")
+    crate::schema::insert_meta(conn, &ids).map_err(store)?;
+    conn.execute_batch(&format!("PRAGMA user_version = {MIGRATED_USER_VERSION}"))
         .map_err(store)?;
     step(hooks, "commit")?;
     tx.commit().map_err(store)?;
@@ -521,7 +646,7 @@ fn convert(
     skip: &dyn Fn(u8, u64) -> bool,
     sink: &mut Sink<'_>,
 ) -> Result<(), String> {
-    let (mut key, mut value) = (Vec::new(), Vec::new());
+    let (mut key, mut value) = (SecureVec::new(), SecureVec::new());
     for (tag, name, pk, columns) in ROWS {
         let width = pk.split(',').count();
         let select = format!("SELECT {pk},{columns} FROM {name} ORDER BY {pk}");
@@ -534,11 +659,11 @@ fn convert(
                 continue;
             }
             key.clear();
-            key.push(tag);
+            key.extend_from_slice(&[tag]);
             value.clear();
             for (columns, out) in [(0..width, &mut key), (width..n, &mut value)] {
                 for i in columns {
-                    cells::encode(&[cell(row.get_ref(i).map_err(store)?, name)?], out);
+                    cells::encode_secure(&[cell(row.get_ref(i).map_err(store)?, name)?], out);
                 }
             }
             sink(tag, &key, &value)?;
@@ -582,11 +707,11 @@ fn convert(
                 // the name of every cell that follows the table id in its rows (the 1.5.5 reference names: this
                 // store's columns are the reference's). A table with no row has no head: nothing reads one.
                 key.clear();
-                key.push(table::HEAD);
+                key.extend_from_slice(&[table::HEAD]);
                 key.extend_from_slice(&table_id);
                 value.clear();
                 value.extend_from_slice(&table_id);
-                cells::encode(
+                cells::encode_secure(
                     &[
                         Cell::Int(i64::from(table.role)),
                         Cell::Int(i64::try_from(at.len()).unwrap_or(i64::MAX)),
@@ -594,7 +719,7 @@ fn convert(
                     &mut value,
                 );
                 for column in &table.columns {
-                    cells::encode(&[Cell::Text(column)], &mut value);
+                    cells::encode_secure(&[Cell::Text(column)], &mut value);
                 }
                 sink(table::HEAD, &key, &value)?;
             }
@@ -606,7 +731,7 @@ fn convert(
             offsets.clear();
             for i in 0..columns.len() {
                 offsets.push(value.len());
-                cells::encode(
+                cells::encode_secure(
                     &[cell(row.get_ref(i).map_err(store)?, &table.name)?],
                     &mut value,
                 );
@@ -614,7 +739,7 @@ fn convert(
             offsets.push(value.len());
             // The key carries the same encoded cells, in primary-key order.
             key.clear();
-            key.push(table::ROW);
+            key.extend_from_slice(&[table::ROW]);
             key.extend_from_slice(&table_id);
             for &i in &at {
                 key.extend_from_slice(&value[offsets[i]..offsets[i + 1]]);

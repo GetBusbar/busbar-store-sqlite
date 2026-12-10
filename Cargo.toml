@@ -32,8 +32,8 @@ publish = false
 repository = "https://github.com/GetBusbar/busbar-store-sqlite"
 
 # SDK-SAFE-TEST-HOST r7 section 10.6 check 4: member features that are test-only (named `test*`, or
-# forwarding to busbar-contract test-support/abi-scan/test-seal or to a loader/facade feature). Neither
-# member declares a feature, so the list is empty.
+# forwarding to busbar-contract test-support/abi-scan/test-seal or to a loader/facade feature).
+# `store-sqlite` declares `golden` (`busbar-plugin-sdk/host`) and `test-alloc` (`busbar-plugin-sdk/test-support`).
 [workspace.metadata.busbar]
 test-only-features = ["golden", "busbar-store-sqlite/test-alloc"]
 

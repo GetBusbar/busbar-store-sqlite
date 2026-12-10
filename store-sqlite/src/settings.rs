@@ -8,11 +8,11 @@ use busbar_plugin_sdk::fail::{refused, Fail};
 
 /// The operator's settings, parsed and nothing more: validation runs this alone, before any database is opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Settings {
+pub(crate) struct Settings {
     /// The database file (or an in-memory spelling).
-    pub db_path: String,
+    pub(crate) db_path: String,
     /// SQLite's busy timeout, in ms; never negative, at most [`MAX_BUSY_MS`].
-    pub busy_timeout_ms: u64,
+    pub(crate) busy_timeout_ms: u64,
 }
 
 impl Settings {
@@ -67,7 +67,7 @@ pub(crate) struct Settled {
     pub(crate) budget: usize,
     /// The canonical bag, when the bag held anything the store converts or drops; `None` = it was canonical.
     pub(crate) canonical: Option<Vec<u8>>,
-    /// One line per conversion (the key's name, never a value).
+    /// One WARN line per conversion (names each dropped or clamped key, and for numeric adjustments only the bound or integer size, never arbitrary values).
     pub(crate) lines: Vec<String>,
 }
 
