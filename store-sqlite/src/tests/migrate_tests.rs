@@ -807,3 +807,44 @@ fn a_hot_rollback_journal_is_recovered_during_migration() {
     assert_eq!(go(path_text(&dst), &mut admit, &quick()), Ok(Arm::Migrated));
     assert!(!import(&dst).is_empty());
 }
+
+#[test]
+fn an_oversized_denylist_row_that_cannot_fit_a_scan_page_with_continuation_is_refused_and_rolled_back(
+) {
+    use busbar_plugin_sdk::typed::store::{self as wire, room};
+
+    let path = scratch(NO_CREDENTIALS);
+    let sub = "oversized-denylist-sub";
+    let key_len = cells::key(table::DENY, &[Cell::Text(sub)]).len();
+    let base_val_len = cells::value(&[Cell::Text(sub), Cell::Text(""), Cell::Int(1)]).len();
+    let done = room(std::mem::size_of::<wire::ScanDone>());
+    let next = room(key_len);
+    let target_val =
+        crate::engine::OUT_MAX - done - 8 - std::mem::size_of::<wire::RowRec>() - key_len;
+    let reason_len = ((target_val - base_val_len) / 8) * 8;
+    let reason = "x".repeat(reason_len);
+    let actual_val_len = cells::value(&[Cell::Text(sub), Cell::Text(&reason), Cell::Int(1)]).len();
+    let row = room(std::mem::size_of::<wire::RowRec>() + key_len + actual_val_len);
+    assert!(
+        done + row <= crate::engine::OUT_MAX && done + row + next > crate::engine::OUT_MAX,
+        "row fits only without continuation (done={done}, row={row}, next={next})"
+    );
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO denylist (sub, reason, created_at) VALUES (?1, ?2, 1)",
+            rusqlite::params![sub, reason],
+        )
+        .unwrap();
+    }
+    let before = dump(&path);
+    let mut never = |_: u64| -> Result<(), String> { panic!("no recoverable credentials") };
+    let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
+    assert!(refusal.starts_with("UNKNOWN:"), "{refusal}");
+    assert_eq!(
+        dump(&path),
+        before,
+        "oversized migration row must roll back cleanly without publishing a native marker"
+    );
+}
