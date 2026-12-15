@@ -1297,6 +1297,15 @@ fn an_open_creates_the_native_tables_and_the_1_5_5_barrier_and_nothing_else() {
     assert_eq!(format, PHYSICAL_VERSION.to_le_bytes());
 }
 
+#[cfg(unix)]
+fn chmod_0600(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn chmod_0600(_path: &std::path::Path) {}
+
 #[test]
 fn a_file_that_is_not_this_builds_schema_is_refused_and_left_alone() {
     let scratch = Scratch::new("foreign");
@@ -1305,6 +1314,7 @@ fn a_file_that_is_not_this_builds_schema_is_refused_and_left_alone() {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.execute_batch("CREATE TABLE unrelated(x)").unwrap();
     }
+    chmod_0600(&path);
     let before = std::fs::read(&path).unwrap();
     let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
         .err()
@@ -1356,6 +1366,7 @@ fn a_file_that_is_not_sqlite_fails_with_sqlites_reason_and_is_left_alone() {
     let scratch = Scratch::new("not-sqlite");
     let path = scratch.0.join("native.db");
     std::fs::write(&path, [b'x'; 4096]).unwrap();
+    chmod_0600(&path);
     let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
         .err()
         .expect("refused");
@@ -1885,6 +1896,7 @@ fn end_to_end_migration_cold_chain_and_open_location_handoff() {
         .starts_with("STORE:"));
 
     let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
+    chmod_0600(&path);
     let dir = path.parent().expect("scratch parent").to_path_buf();
     let settings = settle(
         serde_json::json!({ "db_path": path })
@@ -1963,6 +1975,7 @@ fn nonzero_empty_catalog_fresh_init_and_corrupt_meta_invariants() {
         .unwrap();
     }
     assert!(std::fs::metadata(&fresh_path).unwrap().len() > 0);
+    chmod_0600(&fresh_path);
     let fresh_settings = settle(
         serde_json::json!({ "db_path": fresh_path })
             .to_string()
