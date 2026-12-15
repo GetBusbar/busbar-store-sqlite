@@ -256,6 +256,15 @@ fn store(e: rusqlite::Error) -> String {
     }
 }
 
+/// A SQLite error on migration `COMMIT`: unlike pre-commit errors, a `COMMIT` error can leave the
+/// on-disk outcome ambiguous (the transaction may have committed or rolled back), so it must never
+/// claim "nothing was written" or map to `LIVE_WRITER`.
+pub(crate) fn commit_error(e: rusqlite::Error) -> String {
+    format!(
+        "STORE: the SQLite 1.5.5 migration COMMIT failed ({e}); outcome is unknown — inspect the file before retrying"
+    )
+}
+
 fn verify_text(tag: u8, what: &str) -> String {
     format!("VERIFY: R0 table {tag}: {what}; the 1.5.5 store was left as it was")
 }
@@ -626,7 +635,7 @@ fn transact(
     conn.execute_batch(&format!("PRAGMA user_version = {MIGRATED_USER_VERSION}"))
         .map_err(store)?;
     step(hooks, "commit")?;
-    tx.commit().map_err(store)?;
+    tx.commit().map_err(commit_error)?;
     Ok(Arm::Migrated)
 }
 
