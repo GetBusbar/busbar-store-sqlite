@@ -7,17 +7,62 @@
 
 use std::path::PathBuf;
 
-/// The `needs = [...]` line inside the `[package.metadata.busbar]` table of a manifest, if any.
-fn needs_line(text: &str) -> Option<&str> {
+/// Strip a `# ...` TOML comment outside double/single quotes on one line.
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    for (i, b) in line.bytes().enumerate() {
+        match quote {
+            Some(b'"') if escape => escape = false,
+            Some(b'"') if b == b'\\' => escape = true,
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'#' => return &line[..i],
+            None => {}
+        }
+    }
+    line
+}
+
+/// The `needs = [...]` value inside `[package.metadata.busbar]` (single- or multi-line, comments stripped).
+fn needs_array(text: &str) -> Option<String> {
     let mut in_table = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
+    let mut collecting = false;
+    let mut buf = String::new();
+    for raw in text.lines() {
+        let t = strip_comment(raw).trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !collecting && t.starts_with('[') {
             in_table = t == "[package.metadata.busbar]";
             continue;
         }
-        if in_table && t.starts_with("needs") {
-            return Some(t);
+        if !in_table {
+            continue;
+        }
+        if !collecting {
+            if let Some(rest) = t.strip_prefix("needs") {
+                let rest = rest.trim_start();
+                if let Some(rhs) = rest.strip_prefix('=') {
+                    let rhs = rhs.trim_start();
+                    if let Some(after) = rhs.strip_prefix('[') {
+                        collecting = true;
+                        if let Some((inner, _)) = after.split_once(']') {
+                            return Some(inner.to_owned());
+                        }
+                        buf.push_str(after);
+                        buf.push(' ');
+                    }
+                }
+            }
+        } else if let Some((inner, _)) = t.split_once(']') {
+            buf.push_str(inner);
+            return Some(buf);
+        } else {
+            buf.push_str(t);
+            buf.push(' ');
         }
     }
     None
@@ -25,15 +70,19 @@ fn needs_line(text: &str) -> Option<&str> {
 
 fn declares_filesystem(manifest: PathBuf) {
     let text = std::fs::read_to_string(&manifest).expect("read Cargo.toml");
-    let line = needs_line(&text).unwrap_or_else(|| {
+    let array = needs_array(&text).unwrap_or_else(|| {
         panic!(
-            "{}: no needs under [package.metadata.busbar]",
+            "{}: no needs array under [package.metadata.busbar]",
             manifest.display()
         )
     });
+    let has_filesystem = array
+        .split(',')
+        .map(str::trim)
+        .any(|item| item == "\"filesystem\"" || item == "'filesystem'");
     assert!(
-        line.contains("\"filesystem\""),
-        "{}: needs lacks \"filesystem\": {line}",
+        has_filesystem,
+        "{}: needs lacks \"filesystem\": [{array}]",
         manifest.display()
     );
 }

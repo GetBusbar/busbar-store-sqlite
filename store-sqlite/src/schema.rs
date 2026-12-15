@@ -249,6 +249,16 @@ pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
                 _ => return Err(Error::Unsupported),
             }
         }
+        let name = if let Some(path) = name
+            .strip_prefix("//localhost")
+            .filter(|p| p.starts_with('/'))
+        {
+            path
+        } else if name.starts_with("//") && !name.starts_with("///") {
+            return Err(Error::Unsupported);
+        } else {
+            name
+        };
         if mode == Some("memory")
             || (name == ":memory:" && matches!(mode, None | Some("rw" | "rwc")))
         {
@@ -264,16 +274,6 @@ pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
             return Err(Error::Unsupported);
         }
         create = mode != Some("rw");
-        let name = if let Some(path) = name
-            .strip_prefix("//localhost")
-            .filter(|p| p.starts_with('/'))
-        {
-            path
-        } else if name.starts_with("//") && !name.starts_with("///") {
-            return Err(Error::Unsupported);
-        } else {
-            name
-        };
         let mut decoded = Vec::with_capacity(name.len());
         let source = name.as_bytes();
         let mut at = 0;
@@ -323,8 +323,19 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
     }
     let Location { path, create } = location;
     let path = if path.exists() {
-        path.canonicalize()
-            .map_err(|e| Error::Unavailable(e.to_string()))?
+        let canonical = path
+            .canonicalize()
+            .map_err(|e| Error::Unavailable(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta =
+                std::fs::metadata(&canonical).map_err(|e| Error::Unavailable(e.to_string()))?;
+            if meta.is_file() && meta.nlink() > 1 {
+                return Err(Error::Unsupported);
+            }
+        }
+        canonical
     } else {
         let parent = path
             .parent()

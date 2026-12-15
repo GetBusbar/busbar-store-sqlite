@@ -65,6 +65,35 @@ fn a_new_store_file_is_created_0600_as_a_plain_path_and_through_a_file_uri() {
     assert!(!reopened.memory);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_preexisting_group_or_world_accessible_store_file_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("oss-permissive");
+    let path = scratch.0.join("native.db");
+    std::fs::write(&path, b"").unwrap();
+    for mode in [0o644, 0o640, 0o604, 0o660] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+            .err()
+            .unwrap_or_else(|| panic!("mode {mode:o} must be refused"));
+        assert_eq!(fail.code(), refused::R_CONFIG, "mode {mode:o}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"", "nothing written");
+
+        let rw_uri = format!("file:{}?mode=rw", uri_path(&path));
+        let rw_fail = Engine::open(&settings_for(&rw_uri), usize::MAX, &mut identities())
+            .err()
+            .unwrap_or_else(|| panic!("mode=rw on {mode:o} must be refused"));
+        assert_eq!(rw_fail.code(), refused::R_CONFIG, "mode=rw {mode:o}");
+    }
+    // Tightening the file to owner-only 0600 allows open to initialize and serve it.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let engine = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .expect("0600 pre-existing file opens");
+    assert!(!engine.memory);
+}
+
 #[test]
 fn memory_spellings_are_in_process_and_non_durable_and_info_still_declares_dur_local() {
     for spelling in [
