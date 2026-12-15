@@ -449,6 +449,7 @@ fn check_and_location_reject_negative_uri_cases() {
         "file:/tmp/a%ZZb.db",
         "file:/tmp/a%FFb.db",
         "file://otherhost/tmp/a.db",
+        "file://remote.example/db?mode=memory",
         "file:/tmp/a.db?readonly",
         "file:/tmp/a.db?mode=rw&mode=rwc",
     ] {
@@ -477,4 +478,32 @@ fn check_and_location_reject_negative_uri_cases() {
             "location: {uri}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_path_refuses_hard_linked_database_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "busbar-sqlite-hardlink-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let primary = dir.join("primary.db");
+    let alias = dir.join("alias.db");
+    std::fs::write(&primary, b"").unwrap();
+    std::fs::hard_link(&primary, &alias).unwrap();
+
+    assert_eq!(
+        crate::schema::configured_path(&primary).err(),
+        Some(crate::schema::Error::Unsupported),
+        "primary path with hard-link alias must be refused"
+    );
+    assert_eq!(
+        crate::schema::configured_path(&alias).err(),
+        Some(crate::schema::Error::Unsupported),
+        "hard-link alias must be refused"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

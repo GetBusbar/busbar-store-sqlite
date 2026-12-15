@@ -494,6 +494,23 @@ pub(crate) struct Engine {
     pub(crate) memory: bool,
 }
 
+#[cfg(unix)]
+fn check_private_mode(path: &std::path::Path, must_exist: bool) -> Result<(), Fail> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(_) if !must_exist => return Ok(()),
+        Err(error) => return Err(crate::cold::create_failed(&error)),
+    };
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            "CONFIG: the SQLite governance store file must not be group- or world-accessible (expected mode 0600)",
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Opens (creating when empty) the native file the settings name and checks its durability posture. The 1.5.5
     /// data step has already run (`migrate::run_location`); a file that is not this build's schema is refused, nothing written.
@@ -515,18 +532,24 @@ impl Engine {
             Fail::refused_because(refused::R_CONFIG, "db_path is not valid UTF-8")
         })?;
         #[cfg(unix)]
-        if name != ":memory:" && location.create {
-            use std::os::unix::fs::OpenOptionsExt;
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-            {
-                Ok(file) => drop(file),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(crate::cold::create_failed(&error)),
+        if name != ":memory:" {
+            if location.create {
+                use std::os::unix::fs::OpenOptionsExt;
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                {
+                    Ok(file) => drop(file),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        check_private_mode(path, true)?;
+                    }
+                    Err(error) => return Err(crate::cold::create_failed(&error)),
+                }
+            } else {
+                check_private_mode(path, false)?;
             }
         }
         let mut flags =
