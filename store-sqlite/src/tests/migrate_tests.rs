@@ -891,3 +891,15 @@ fn migration_commit_error_reports_unknown_outcome_not_nothing_written() {
         (Status::FAILED, failed::F_UNAVAILABLE)
     );
 }
+
+#[test]
+fn migration_commit_busy_error_never_maps_to_live_writer_or_nothing_written() {
+    let err = crate::migrate::commit_error(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        None,
+    ));
+    assert!(err.starts_with("STORE:"), "{err}");
+    assert!(!err.starts_with("LIVE_WRITER"), "{err}");
+    assert!(err.contains("outcome is unknown"), "{err}");
+    assert!(!err.contains("nothing was written"), "{err}");
+}
