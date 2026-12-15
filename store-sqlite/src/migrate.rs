@@ -61,6 +61,8 @@ pub(crate) struct Hooks<'a> {
     pub(crate) fail: &'a dyn Fn(&str) -> bool,
     pub(crate) after_convert: &'a dyn Fn(&Connection),
     pub(crate) skip: &'a dyn Fn(u8, u64) -> bool,
+    #[cfg(test)]
+    pub(crate) on_conn: &'a dyn Fn(&mut Connection),
 }
 
 impl Hooks<'static> {
@@ -73,6 +75,8 @@ impl Hooks<'static> {
         fail: &|_: &str| false,
         after_convert: &|_: &Connection| {},
         skip: &|_: u8, _: u64| false,
+        #[cfg(test)]
+        on_conn: &|_: &mut Connection| {},
     };
 }
 
@@ -558,6 +562,8 @@ fn transact(
     hooks: &Hooks<'_>,
 ) -> Result<Arm, String> {
     step(hooks, "lock")?;
+    #[cfg(test)]
+    (hooks.on_conn)(&mut c);
     let tx = c.transaction_with_behavior(TransactionBehavior::Exclusive);
     let tx = tx.map_err(store)?;
     let conn: &Connection = &tx;
