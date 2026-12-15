@@ -848,3 +848,46 @@ fn an_oversized_denylist_row_that_cannot_fit_a_scan_page_with_continuation_is_re
         "oversized migration row must roll back cleanly without publishing a native marker"
     );
 }
+
+/// Issue #15: a SQLite error during migration `COMMIT` can leave the on-disk outcome ambiguous,
+/// so the diagnostic must report an unknown outcome rather than promising "nothing was written".
+#[test]
+fn migration_commit_error_reports_unknown_outcome_not_nothing_written() {
+    use busbar_plugin_sdk::fail::failed;
+    use busbar_plugin_sdk::types::Status;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let path = scratch(RECOVERABLE);
+    let commits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&commits);
+    let on_conn = move |conn: &mut Connection| {
+        let seen = Arc::clone(&seen);
+        conn.commit_hook(Some(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            true
+        }))
+        .unwrap();
+    };
+    let hooks = Hooks {
+        on_conn: &on_conn,
+        ..quick()
+    };
+
+    let err = go(path_text(&path), &mut admit, &hooks).unwrap_err();
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        1,
+        "the migration COMMIT actually ran and failed"
+    );
+    assert!(err.starts_with("STORE:"), "{err}");
+    assert!(err.contains("outcome is unknown"), "{err}");
+    assert!(!err.contains("nothing was written"), "{err}");
+    assert!(!err.contains("left as it was"), "{err}");
+
+    let fail = crate::door::fail_of(err);
+    assert_eq!(
+        (fail.status(), fail.code()),
+        (Status::FAILED, failed::F_UNAVAILABLE)
+    );
+}
