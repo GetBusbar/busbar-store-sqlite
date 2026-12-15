@@ -652,6 +652,22 @@ fn cell<'a>(value: ValueRef<'a>, name: &str) -> Result<Cell<'a>, String> {
     })
 }
 
+/// Bounded pre-check before encoding a cell into `SecureVec` so an oversized legacy TEXT/BLOB
+/// cannot exhaust memory before `write`'s exact `scan_row_fits` refusal.
+fn check_cell_budget(tag: u8, current: usize, cell: &Cell<'_>) -> Result<(), String> {
+    let raw = match *cell {
+        Cell::Text(s) => s.len(),
+        Cell::Blob(b) => b.len(),
+        _ => 0,
+    };
+    if raw > crate::engine::OUT_MAX || current.saturating_add(raw) > crate::engine::OUT_MAX {
+        return Err(format!(
+            "UNKNOWN: R0 table {tag} row exceeds the scan reply limit; nothing was written"
+        ));
+    }
+    Ok(())
+}
+
 /// Every R0 row the 1.5.5 store holds, in tag order, as `sink(tag, key, value)`: the core-kind tables row for
 /// row, then every legacy table's rows as legacy rows, cell for cell. A row for which `skip(tag, index)` answers
 /// `true` is left out (`index` counts the rows of one tag).
@@ -678,7 +694,9 @@ fn convert(
             value.clear();
             for (columns, out) in [(0..width, &mut key), (width..n, &mut value)] {
                 for i in columns {
-                    cells::encode_secure(&[cell(row.get_ref(i).map_err(store)?, name)?], out);
+                    let c = cell(row.get_ref(i).map_err(store)?, name)?;
+                    check_cell_budget(tag, out.len(), &c)?;
+                    cells::encode_secure(&[c], out);
                 }
             }
             sink(tag, &key, &value)?;
@@ -746,10 +764,9 @@ fn convert(
             offsets.clear();
             for i in 0..columns.len() {
                 offsets.push(value.len());
-                cells::encode_secure(
-                    &[cell(row.get_ref(i).map_err(store)?, &table.name)?],
-                    &mut value,
-                );
+                let c = cell(row.get_ref(i).map_err(store)?, &table.name)?;
+                check_cell_budget(table::ROW, value.len(), &c)?;
+                cells::encode_secure(&[c], &mut value);
             }
             offsets.push(value.len());
             // The key carries the same encoded cells, in primary-key order.
