@@ -20,10 +20,8 @@
         "integer",
         "null"
       ],
-      "minimum": 0,
-      "maximum": 25000,
       "default": 5000,
-      "description": "Busy timeout in milliseconds, at most 25000 (a 1.5.x value above it is clamped on open). Omitted or null uses 5000. A value that is not a whole number is dropped on open.",
+      "description": "Busy timeout in milliseconds. The store honors at most 25000: a larger value (1.5.x accepted up to 2^31) is clamped to 25000 on open, and a negative value is dropped on open. Omitted or null uses 5000.",
       "x-busbar-integer-token": "signed"
     },
     "input_budget_bytes": {
