@@ -1,74 +1,39 @@
-<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-store-sqlite
 
-First-party signed kind:store plugin cdylib: the SQLite governance store packaged as a droppable busbar plugin exporting the store C ABI. Drop the built library into the plugins folder and set store.module: sqlite.
+The SQLite governance store for Busbar 1.6.0, packaged as a signed drop-in `kind: store` plugin. It is **not** linked into the default Busbar 1.6.0 distribution. To use it, place the signed tarball in Busbar's plugins directory and set `store.module: sqlite`. Busbar then loads the library in-process at boot (`dlopen`'d, not spawned as a separate process).
 
-| kind | alias | crate | busbar | license |
+| Kind | Module / Alias | Crate | Busbar | License |
 |---|---|---|---|---|
-| `store` | `sqlite` | `busbar-store-sqlite-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `store` | `sqlite` | `busbar-store-sqlite-plugin` (cdylib) · `busbar-store-sqlite` (logic) | 1.6.0+ | Apache-2.0 |
 
-<!-- fleet:header:end -->
+[Busbar](https://github.com/GetBusbar/busbar) · [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md) · [Releases](https://github.com/GetBusbar/busbar-store-sqlite/releases)
 
-## What it is for
+## Overview
 
-**This plugin's version: v1.6.0.** (Independently versioned from busbar
-itself — see [Versioning](#versioning) below.)
+This plugin stores the records that Busbar core commits through the store kind. It stores opaque keys and values in namespaces and supports reading, scanning and committing them atomically. The meaning of each record belongs to core, and the store never decodes one. Identity, accounting, retention and token policy also belong to core. The store has no typed backend business API.
 
-[![codecov](https://codecov.io/gh/GetBusbar/busbar-store-sqlite/branch/dev/graph/badge.svg)](https://codecov.io/gh/GetBusbar/busbar-store-sqlite)
-[![Release](https://img.shields.io/github/v/release/GetBusbar/busbar-store-sqlite)](https://github.com/GetBusbar/busbar-store-sqlite/releases)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-
-The first-party, signed `kind: store` plugin for
-[busbar](https://getbusbar.com): the SQLite governance store packaged as
-a droppable plugin — a `cdylib` exporting the store C ABI. Drop the
-built library into busbar's plugins folder, set
-`store: { module: sqlite, settings: {...} }`, and busbar loads it in-process at boot
-(`dlopen`'d, not spawned as a separate process).
-
-- A durable home for the records core commits through the store kind (the config names
-  its store): opaque keys and values in namespaces, read, scanned and committed
-  atomically. What a record means is core's; the store never decodes one —
-  single-node, file-backed, zero external dependencies (SQLite is bundled).
-- The reference `kind: store` plugin: a minimal example of adapting an
-  engine-agnostic storage backend to the plugin C ABI.
+- **Primitives:** opaque reads, scans, conditional atomic commits and store-clock observations over one local SQLite file.
+- **Topology:** single node, file-backed, with no external dependencies. SQLite is compiled from source (`rusqlite` `bundled`), so the plugin does not need the system `libsqlite3`.
+- **Durability:** a file-backed database is durable on the local node. The plugin declares `DUR_LOCAL` statically in its ABI info response. That value is also reported for `:memory:` databases, which are **not** durable (see [Configuration](#configuration-busbar-160)).
+- **Clock:** SQLite uses the local host clock. Sharing one database file across hosts with independent clocks is unsupported.
+- **Execution model:** the store declares `F_BLOCKING_FILE`, so core runs every entry on its store lane. The store never needs the host for I/O.
+- **Declared needs:** `filesystem`, because the store opens the SQLite database file. See [`store-sqlite/declares.json`](store-sqlite/declares.json).
+- **Exports:** the logic crate exports `PLUGIN` (from `plugin!`) and no symbol. The thin `busbar-store-sqlite-plugin` cdylib exports that same header as its one symbol, `busbar_plugin` (`export!`), and only when built with the `dropped-in` feature. Both crates forbid `unsafe` code.
+- **Migration on open:** `open` converts a Busbar 1.5.5 database in place. There is no separate migrate step (see [Upgrading from 1.5.5](#upgrading-from-155)).
 
 ### Versioning
 
-This plugin is versioned **independently of busbar** — `v1.6.0` here says
-nothing about which busbar release it is. Compatibility with busbar is
-stated separately: **requires busbar 1.6.0+** — the release whose primitive persistence interface this crate implements. Pin both versions explicitly in production; do
-not assume they move together.
+This plugin is versioned **independently of Busbar**. Plugin version `v1.6.0` does not identify a Busbar release. The plugin **requires Busbar 1.6.0+**, the release whose primitive persistence interface this crate implements. In production, pin the Busbar version and the plugin version explicitly, and do not assume they move together.
 
-### Persistence and upgrades
+## Configuration (Busbar 1.6.0)
 
-The SQLite backend implements opaque reads, scans, conditional atomic commits and
-store-clock observations. Identity, accounting, retention and token policy belong
-to core. SQLite uses a local host clock; sharing a file across hosts with independent
-clocks is unsupported.
-
-The store converts itself when it opens (there is no separate migrate step). `open` settles the settings
-bag first: a 1.5.5 bag keeps `db_path` and a whole-number `busy_timeout_ms` (clamped to 25,000 ms, with a
-log line), keeps `input_budget_bytes` (dropped with a log line when below the store's `max_out`, so an upgraded
-bag always opens), and drops every other key with one log line naming it; the canonical
-bag is stated back to core, and a canonical bag is a fixed point. It then reads one marker in the file: a
-current file is opened with nothing written. A busbar 1.5.5 file is converted in place in one exclusive
-transaction (credentials, store revision, denylist and audit rows use their defined R0 column
-projections; keys, usage windows and usage metering are copied cell for cell as opaque legacy
-rows with table-role and column metadata under the import namespace for core to read. The
-`store_meta` schema bookkeeping is retained but is not imported. Core's migration gives the
-imported records their meaning; the 1.5.5 tables are kept as `busbar155_*`, and a stub makes a 1.5.5 open fail), after the host's recoverable-credential gate admits
-it. A file written by a newer build is refused (`NEWER`), a pre-release 1.6 file (physical format 1 or 2) is
-refused with the receipt-era explanation, another SQLite file is refused as unknown, and a live 1.5.5 process
-holding the file is refused (`LIVE_WRITER`); nothing is written in any refusal.
-
-The logic crate exports `PLUGIN` (from `plugin!`), shared by linked installations and the thin
-`store-sqlite-plugin` cdylib, which exports it as the one symbol `busbar_plugin` (`export!`, behind the
-`dropped-in` feature). The store declares `F_BLOCKING_FILE` (core runs every entry on its store lane) and
-never needs the host for I/O. There is no typed backend business API.
-
-## Config
+Enable plugin loading, put the signed tarball in the plugins directory, and select the store:
 
 ```yaml
+plugins:
+  enabled: true
+  dir: plugins
+
 store:
   module: sqlite
   settings:
@@ -78,72 +43,97 @@ store:
 
 | Setting | Required | Default | Notes |
 |---|---|---|---|
-| `db_path` | no | `busbar-governance.db` | Path to the SQLite database file, or a `file:` URI naming one (created `0600` like a plain path; only `mode=rw`, `mode=rwc`, `mode=memory` and `cache=private` are accepted for writable runtime access; locking/VFS overrides and shared-cache aliases are refused; missing `mode=rw` files are an open error, and the plugin refuses `mode=ro`). `:memory:` (or a `file:` URI with `mode=memory`) opens an in-process, non-durable database: everything, including `op_id` dedupe receipts and redeemed single-use tokens, is lost on restart. The plugin logs an explicit WARN when opening a memory database. The ABI info response still declares the static `DUR_LOCAL` durability value; it does not report memory stores as ephemeral. |
-| `busy_timeout_ms` | no | `5000` | SQLite's `busy_timeout`, in milliseconds. `0` is accepted (a deliberate "never retry, fail fast on any contention" setting). An unsigned whole-number token above 25000 is clamped to 25000 (under core's 30 s store call budget), with a WARN. Other non-null values, including negatives, `-0`, fractions and strings, are dropped with a WARN and use the default. |
-| `input_budget_bytes` | no | host admission only | Positive integer fitting the platform's `usize`, at least the store's `max_out` (16777216); limits the input bytes accepted by one store entry. `null`, zero and invalid types are refused. |
+| `db_path` | no | `busbar-governance.db` | Path to the SQLite database file, or a `file:` URI that names one. A new database is created with mode `0600`, as with a plain path. For writable runtime access, only `mode=rw`, `mode=rwc`, `mode=memory` and `cache=private` are accepted. Locking/VFS overrides and shared-cache aliases are refused. A `mode=rw` URI whose file is missing causes an open error. `mode=ro` is refused. `:memory:` (or a `file:` URI with `mode=memory`) opens an in-process, non-durable database, and the plugin logs a WARN when it opens one. Everything in that database is lost on restart, including `op_id` dedupe receipts and redeemed single-use tokens. The ABI info response still declares the static `DUR_LOCAL` value and does not report memory stores as ephemeral. |
+| `busy_timeout_ms` | no | `5000` | SQLite's `busy_timeout`, in milliseconds. `0` is accepted and means never retry: any contention fails immediately. An unsigned whole-number token above `25000` is clamped to `25000` with a WARN, which keeps it under core's 30 s store call budget. Any other non-null value (negatives, `-0`, fractions, strings) is dropped with a WARN, and the default is used. |
+| `input_budget_bytes` | no | host admission only | The maximum number of input bytes that one store entry accepts. It must be a positive integer that fits the platform's `usize` and is at least the store's `max_out` (`16777216`, 16 MiB). `null`, zero and invalid types are refused. |
 
-**`db_path` must be an explicit absolute path in any real deployment.** The
-`busbar-governance.db` default is resolved relative to the engine
-process's *current working directory* at the moment it calls `open` —
-not relative to the plugin, the config file, or `plugins.dir`. Under
-systemd without an explicit `WorkingDirectory=`, or across a deploy that
-changes cwd between restarts, the engine can silently bind to a
-*different* file each time: it boots healthy, but against an empty
-database (none of the records core committed before). This looks
-like nothing is wrong at boot — it reads as data loss only once someone
-notices the records are missing. The default file name is kept from
-1.5.5, so an upgraded node with no `db_path` opens the same file it did. Always set `db_path` to a full
-absolute path (e.g. `/var/lib/busbar/governance.db`, as in the example
-below) in production.
+The settings schema is [`store-sqlite/src/settings.schema.json`](store-sqlite/src/settings.schema.json).
 
-Settings settlement runs during both `check` and `open`. Unknown keys, including the
-settings busbar 1.5.5 accepted and never read, are removed. During `open`, each removal or conversion is
-logged at WARN; `open` returns
-the canonical settings bag to core. A typo such as `dbpath` therefore leaves
-`db_path` absent and opens the default file. Empty input and JSON `null` are treated
-as an empty bag; malformed JSON and other non-object values are refused.
+> **Always set `db_path` to an explicit absolute path in production.** The default `busbar-governance.db` is resolved relative to the engine process's *current working directory* when `open` runs. It is not resolved relative to the plugin, the config file or `plugins.dir`. Under systemd without an explicit `WorkingDirectory=`, or after a deploy that changes the working directory between restarts, the engine can bind to a *different* file on each boot. It then boots healthy against an empty database that has none of the records core committed before. Nothing looks wrong at boot, and the loss shows only when someone notices the missing records. The default file name is the same as in 1.5.5, so an upgraded node with no `db_path` opens the same file it used before.
 
-A present `db_path` must be a nonblank string or `null`; a wrong type or blank
-string is a config error. Missing or explicit `null` values for `db_path` and
-`busy_timeout_ms` use their defaults. In particular, a template that renders
-`db_path` as `null` opens the default relative path. `input_budget_bytes`, when
-present, must be a positive integer; it does not accept `null`. It may not be below the store's `max_out`
-(16777216, 16 MiB): core sizes one commit up to that bound, so `open` and `check` refuse a smaller budget as config,
-naming both numbers, and the settings schema states that minimum for a current bag.
+### Settings settlement
 
-## Build
+Settlement runs during both `check` and `open`. `check` validates the spelling of `db_path` only and does not touch the file system. Resolving the location is `open`'s job.
 
-Needs a Rust toolchain ([rustup](https://rustup.rs)). No sibling busbar
-checkout is needed to build or run the tests (see [Dependencies](#dependencies) below).
+- Empty input and JSON `null` are treated as an empty bag. Malformed JSON and non-object values are refused as config errors, and the error names the JSON type received.
+- Unknown keys are removed, including settings that Busbar 1.5.5 accepted but never read. During `open`, each removal or conversion is logged at WARN. A typo such as `dbpath` therefore leaves `db_path` absent, and the default file is opened.
+- A present `db_path` must be a nonblank string or `null`. A wrong type or a blank string is a config error. If `db_path` or `busy_timeout_ms` is missing or `null`, its default is used. In particular, a template that renders `db_path` as `null` opens the default relative path.
+- `input_budget_bytes` does not accept `null`. In a canonical (current) bag, a value below `max_out` (16777216) is refused by both `open` and `check`, and the error names both numbers, because core sizes one commit up to that bound.
+- `open` returns the canonical settings bag to core. A canonical bag settles to itself, so opening the returned config a second time changes nothing.
+
+## Upgrading from 1.5.5
+
+The store converts itself when it opens, and there is no separate migrate step.
+
+**1. Settings bag.** `open` settles the settings first:
+
+- `db_path` is kept.
+- `busy_timeout_ms` is kept when its typed reading is an unsigned whole number. A value above `25000` ms is clamped to `25000` with a log line (1.5.x accepted values up to 2^31 ms). If the token is not an unsigned whole number (a sign, including `-0`, a fraction or a string), the key is removed with a log line, because Busbar 1.5.5 did not read it as whole milliseconds and used its default.
+- Every other key is removed, with one log line that names it.
+- `input_budget_bytes` is kept, with one exception. If settlement has already removed or clamped another key (the bag is a converted 1.5.x bag) **and** the budget is a valid positive integer below `max_out`, the budget is removed with a log line, so that the converted bag opens. A budget that is not a positive integer is refused before this exception applies. A canonical bag that contains no other converted or removed key, but has the same undersized budget, is refused.
+
+**2. Database file.** `open` then reads one marker in the file:
+
+| File found | Result |
+|---|---|
+| Current 1.6.0 file | Opened. Nothing is written. |
+| Busbar 1.5.5 file | Converted in place in one exclusive transaction, after the host's recoverable-credential gate admits it. Details follow this table. |
+| File written by a newer build | Refused (`NEWER`). |
+| Pre-release 1.6 file (physical format `1` or `2`) | Refused, with the receipt-era explanation. |
+| Any other SQLite file | Refused as unknown. |
+| File held by a live 1.5.5 process | Refused (`LIVE_WRITER`). |
+
+Nothing is written in any refusal.
+
+During a 1.5.5 conversion:
+
+- Credentials, store revision, denylist and audit rows use their defined R0 column projections.
+- Keys, usage windows and usage metering are copied cell for cell as opaque legacy rows, with table-role and column metadata, under the import namespace for core to read.
+- `store_meta` schema bookkeeping is kept but not imported.
+- Core's migration gives the imported records their meaning.
+- The original 1.5.5 tables are kept as `busbar155_*`, and a stub makes a later 1.5.5 open fail.
+
+**Rollback.** A converted file can't be opened by Busbar 1.5.5. Back up the database file before the first 1.6.0 boot if you might need to roll back.
+
+## Building & Testing
+
+You need a Rust toolchain ([rustup](https://rustup.rs)); the pinned version is in `rust-toolchain.toml`. You don't need a sibling Busbar checkout.
+
+The workspace has two crates:
+
+| Crate | Path | Role |
+|---|---|---|
+| `busbar-store-sqlite` | `store-sqlite/` | The logic (`rlib`) and its `PLUGIN` header. Exports no symbol. |
+| `busbar-store-sqlite-plugin` | `store-sqlite-plugin/` | The thin drop-in `cdylib`. Exports `busbar_plugin` with `--features dropped-in`. |
 
 ```sh
+# Drop-in library: target/release/libbusbar_store_sqlite_plugin.{so,dylib}
 cargo build --release -p busbar-store-sqlite-plugin --lib --features dropped-in
-                          # cdylib: target/release/libbusbar_store_sqlite_plugin.{so,dylib}
-cargo test                 # native persistence, historical readers and loader conformance
+
+# Native primitive regressions, crash-cut atomicity, 1.5.5 migration and
+# historical-reader tests, settings validation, wire golden
+cargo test
+
+# Hot-path allocation checks (SDK allocation watch, test-only feature)
+cargo test -p busbar-store-sqlite --features test-alloc
+
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
+The `dropped-in` feature is off by default. Plain `cargo test` does not run loader conformance against the drop-in image. The loader conformance cases are defined in [`testing/conformance/cases.toml`](testing/conformance/cases.toml) (suites in [`testing/conformance/suites.tsv`](testing/conformance/suites.tsv)). They run against the cdylib built with `--features dropped-in`, separately from `cargo test`. `store-sqlite-plugin/Cargo.toml` declares that cdylib test artifact as `BUSBAR_PLUGIN_CDYLIB`.
+
+The 1.5.5 upgrade fixtures are in `store-sqlite/tests/fixtures/1.5.5/`.
+
 ### Dependencies
 
-The runtime SDK is `busbar-plugin-sdk`; there is no busbar dev-dependency (conformance runs in CI from
-`testing/conformance/cases.toml`). It is a git dependency on [busbar](https://github.com/GetBusbar/busbar),
-pinned to the revision in field 1 of `.busbar-ref`. No sibling checkout is needed.
-Third-party dependency tables record their own source revisions in `Cargo.toml`;
-those provenance revisions can differ from the runtime SDK pin. The plugin keeps
-its own `Cargo.lock`.
+`busbar-plugin-sdk` is the plugin's only Busbar dependency, and there is no Busbar dev-dependency. The workspace takes it as a Git dependency on a pinned Busbar source and ref, with the exact package version `=1.6.0-rc.2` in `Cargo.toml`. If you build against a mirror or an alternate source, that source must provide the same pinned SDK code. A matching version string alone does not establish compatibility.
 
-Native conformance tests load the linked door and the built cdylib through the
-safe test host. Build the plugin library with `--features dropped-in` before
-running dropped-in tests; the feature is off by default and enables the
-`busbar_plugin` export.
+Third-party dependency rows come from the workspace table in `Cargo.toml`, which records its own source revisions. Those provenance revisions can differ from the runtime SDK pin. The repository keeps its own `Cargo.lock`.
 
 ### Pack and sign
 
-Once built, the cdylib is packed and signed like any other busbar plugin
-— see
-[`docs/plugins.md`](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md#signing-and-packaging)
-in busbar for the full reference. In short:
+Pack and sign the built cdylib like any other Busbar plugin. The full reference is [`docs/plugins.md`](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md#signing-and-packaging) in the Busbar repository. On Linux:
 
 ```sh
 BUSBAR_SIGN_KEY='<signing key>' busbar-plugin-pack pack \
@@ -154,29 +144,14 @@ BUSBAR_SIGN_KEY='<signing key>' busbar-plugin-pack pack \
     --out busbar-store-sqlite-plugin-1.6.0-x86_64-linux.tar.gz
 ```
 
-For local development without a signing key, `busbar-plugin-pack pack
---allow-unsigned` produces a tarball busbar loads only under
-`plugins.trust.allow_unsigned: true`.
+For local development without a signing key, `busbar-plugin-pack pack --allow-unsigned` produces a tarball that Busbar loads only when `plugins.trust.allow_unsigned: true` is set.
 
-Drop the resulting tarball into busbar's configured `plugins.dir` and
-set:
+Put the resulting tarball in the configured `plugins.dir` and set `store.module: sqlite` (see [Configuration](#configuration-busbar-160)). The full store config reference is [`docs/configuration.md`](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md) in the Busbar repository.
 
-```yaml
-store:
-  module: sqlite
-  settings: { db_path: /var/lib/busbar/governance.db }
-```
+## Contributing
 
-— see [`docs/configuration.md`](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md)
-for the full store config reference.
-
-## Tests
-
-`cargo test` runs native primitive regressions, crash-cut atomicity, bounded historical reader/export tests and settings validation. Loader conformance runs from `testing/conformance/cases.toml` against the built cdylib (CI job `conformance-kind`).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Report security issues through [SECURITY.md](SECURITY.md), not public issues.
 
 ## License
 
-Licensed **Apache-2.0** ([LICENSE](LICENSE)). Contributions welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md). Governed by our
-[Code of Conduct](CODE_OF_CONDUCT.md); security issues go through
-[SECURITY.md](SECURITY.md), not public issues.
+Apache-2.0. See [LICENSE](LICENSE).
