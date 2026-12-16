@@ -511,6 +511,18 @@ fn check_private_mode(path: &std::path::Path, must_exist: bool) -> Result<(), Fa
     Ok(())
 }
 
+/// Refuses an existing store file that is group- or world-accessible (REFUSED R_CONFIG). `opened` runs it before the
+/// 1.5.5 data step, so such a file is refused with nothing written; a missing file and `:memory:` pass.
+pub(crate) fn check_existing_private(location: &schema::Location) -> Result<(), Fail> {
+    #[cfg(unix)]
+    if location.path != std::path::Path::new(":memory:") {
+        check_private_mode(&location.path, false)?;
+    }
+    #[cfg(not(unix))]
+    let _ = location;
+    Ok(())
+}
+
 impl Engine {
     /// Opens (creating when empty) the native file the settings name and checks its durability posture. The 1.5.5
     /// data step has already run (`migrate::run_location`); a file that is not this build's schema is refused, nothing written.

@@ -1963,6 +1963,80 @@ fn end_to_end_migration_cold_chain_and_open_location_handoff() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A group- or world-accessible 1.5.5 file is refused by `opened`'s owner-only check before the data step: the gate is
+/// never asked and the file stays byte-identical (still a 1.5.5 file). Tightened to 0600, the same file migrates and opens.
+#[cfg(unix)]
+#[test]
+fn a_group_or_world_accessible_155_file_is_refused_before_the_data_step_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
+    let dir = path.parent().expect("scratch parent").to_path_buf();
+    let settings = settle(
+        serde_json::json!({ "db_path": path })
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("settings")
+    .settings;
+    let location = match settings.location() {
+        Ok(loc) => loc,
+        Err(fail) => panic!("location failed: {fail:?}"),
+    };
+    let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| test_cold_chain(prev, key, value);
+
+    for mode in [0o644, 0o640, 0o604] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut asked = 0;
+        let mut gate = |_: u64| -> Result<(), String> {
+            asked += 1;
+            Ok(())
+        };
+        let mut mint = identities();
+        let fail = crate::door::open_store(
+            &settings,
+            usize::MAX,
+            &location,
+            &mut crate::migrate::Env {
+                gate: &mut gate,
+                mint: &mut mint,
+                chain: &mut chain,
+            },
+            &crate::migrate_tests::quick(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("mode {mode:o} must be refused"));
+        assert_eq!(fail.code(), refused::R_CONFIG, "mode {mode:o}");
+        assert_eq!(asked, 0, "mode {mode:o}: the gate is never asked");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "mode {mode:o}: nothing written"
+        );
+    }
+
+    chmod_0600(&path);
+    let mut mint = identities();
+    let e = match crate::door::open_store(
+        &settings,
+        usize::MAX,
+        &location,
+        &mut crate::migrate::Env {
+            gate: &mut crate::migrate_tests::admit,
+            mint: &mut mint,
+            chain: &mut chain,
+        },
+        &crate::migrate_tests::quick(),
+    ) {
+        Ok(e) => e,
+        Err(fail) => panic!("a 0600 1.5.5 file migrates and opens: {fail:?}"),
+    };
+    assert!(!e.memory);
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn nonzero_empty_catalog_fresh_init_and_corrupt_meta_invariants() {
     let scratch = Scratch::new("meta-invariants");

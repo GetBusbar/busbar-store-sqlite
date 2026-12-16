@@ -176,21 +176,21 @@ fn the_schema_and_open_agree_on_every_bag() {
         (r#"{"busy_timeout_ms":25000}"#, true),
         (r#"{"db_path":" "}"#, false),
         (r#"{"db_path":1}"#, false),
-        (r#"{"busy_timeout_ms":-1}"#, false),
-        (r#"{"busy_timeout_ms":25001}"#, false),
+        // A 1.5.x busy timeout core validates before `open`: a larger one is clamped and a negative one dropped
+        // at settle, so the schema accepts both and the upgraded bag boots.
+        (r#"{"busy_timeout_ms":-1}"#, true),
+        (r#"{"busy_timeout_ms":25001}"#, true),
+        (r#"{"db_path":"gov.db","busy_timeout_ms":60000}"#, true),
+        (r#"{"busy_timeout_ms":2147483647}"#, true),
         (r#"{"input_budget_bytes":0}"#, false),
         (r#"[]"#, false),
     ];
     for &(text, accepted) in cases {
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(validator.is_valid(&value), accepted, "schema: {text}");
-        // `settle` converts a bag the schema refuses only where 1.5.x accepted it (a larger or fractional
-        // busy_timeout_ms is clamped or dropped); the bag shapes above that it refuses are refused by both.
-        if !text.contains("busy_timeout_ms\":-1") && !text.contains("25001") {
-            // What `open` runs: settle, then the floor (B1); `check` runs the same (k1).
-            let opens = settle(text.as_bytes()).and_then(|s| budget_floor(s.budget));
-            assert_eq!(opens.is_ok(), accepted, "open: {text}");
-        }
+        // What `open` runs: settle, then the floor (B1); `check` runs the same (k1).
+        let opens = settle(text.as_bytes()).and_then(|s| budget_floor(s.budget));
+        assert_eq!(opens.is_ok(), accepted, "open: {text}");
     }
     // A 1.5.x bag with other keys is the shape `open` accepts and the schema also covers (round 31).
     let old: serde_json::Value =
