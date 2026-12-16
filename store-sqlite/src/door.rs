@@ -21,10 +21,11 @@ use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Full, Plugin, Settled};
 use crate::cold;
 use crate::engine::Engine;
 use crate::migrate::{self, Env, Hooks};
+use crate::schema::Location;
 use crate::settings::{self, Settings};
 
-/// The settings schema describes the current timeout range. During upgrades, `open` also accepts
-/// legacy timeout values, clamps or removes them, and returns the canonical bag through CONFIG.
+/// The settings schema accepts every 1.5.x timeout value core validates before `open`; `open` clamps or
+/// removes the ones outside the current range and returns the canonical bag through CONFIG.
 pub(crate) const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
@@ -57,6 +58,21 @@ pub(crate) fn fail_of(text: String) -> Fail {
         "VERIFY" => Fail::failed_because(failed::F_INTERNAL, text),
         _ => Fail::failed_because(failed::F_UNAVAILABLE, text),
     }
+}
+
+/// What `opened` runs on the settled location: the owner-only mode check on an existing file, the 1.5.5 data step,
+/// then the native open. The mode check comes first, so a group- or world-accessible 1.5.5 file is refused before the
+/// data step writes anything.
+pub(crate) fn open_store(
+    settings: &Settings,
+    budget: usize,
+    location: &Location,
+    env: &mut Env<'_>,
+    hooks: &Hooks<'_>,
+) -> Result<Engine, Fail> {
+    crate::engine::check_existing_private(location)?;
+    migrate::run_location(location, env, hooks).map_err(fail_of)?;
+    Engine::open_location(settings, budget, &mut *env.mint, location)
 }
 
 fn entropy(h: &impl HostExt) -> Result<[u8; 16], String> {
@@ -103,7 +119,9 @@ impl Plugin for SqliteStore {
         let mut chain =
             |prev: &[u8; 32], key: &[u8], value: &[u8]| cold::chain(h, prev, key, value);
         let location = settings.location()?;
-        migrate::run_location(
+        let engine = open_store(
+            &settings,
+            budget,
             &location,
             &mut Env {
                 gate: &mut gate,
@@ -111,9 +129,7 @@ impl Plugin for SqliteStore {
                 chain: &mut chain,
             },
             &Hooks::NONE,
-        )
-        .map_err(fail_of)?;
-        let engine = Engine::open_location(&settings, budget, &mut mint, &location)?;
+        )?;
         if engine.memory {
             h.log(
                 level::WARN,
