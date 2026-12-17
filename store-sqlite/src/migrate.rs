@@ -430,7 +430,7 @@ fn detect_raw(c: &Connection) -> Result<Option<Arm>, InspectError> {
 /// canonical SQL, then the rows of its catalog pragmas.
 fn structure(c: &Connection) -> Result<Vec<(String, String)>, InspectError> {
     let mut st = c
-        .prepare("SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type,name LIMIT 257")
+        .prepare("SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT GLOB 'sqlite_stat[0-9]*' ORDER BY type,name LIMIT 257")
         .map_err(inspect_sql)?;
     let mut rows = st.query([]).map_err(inspect_sql)?;
     let mut objects = Vec::new();

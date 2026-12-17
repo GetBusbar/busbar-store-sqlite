@@ -22,6 +22,14 @@ impl Settings {
                 crate::schema::Error::Unsupported => {
                     config("db_path names an unsupported SQLite location".into())
                 }
+                crate::schema::Error::Unavailable(detail) | crate::schema::Error::Busy(detail) => {
+                    Fail::failed_because(
+                        busbar_plugin_sdk::fail::failed::F_UNAVAILABLE,
+                        format!(
+                            "db_path names a file or directory that could not be resolved: {detail}"
+                        ),
+                    )
+                }
                 _ => Fail::failed_because(
                     busbar_plugin_sdk::fail::failed::F_UNAVAILABLE,
                     "db_path names a file or directory that could not be resolved",
