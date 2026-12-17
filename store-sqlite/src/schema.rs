@@ -65,7 +65,9 @@ struct Object {
 
 fn catalogue(c: &Connection) -> Result<Vec<Object>, Error> {
     let mut query = sql(c.prepare(
-        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT 257",
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema \
+         WHERE NOT (type IN ('table','index') AND (name GLOB 'sqlite_autoindex_*' OR name GLOB 'sqlite_stat[0-9]*' OR name = 'sqlite_sequence')) \
+         ORDER BY type,name LIMIT 257",
     ))?;
     let mut rows = sql(query.query([]))?;
     let mut out = Vec::new();

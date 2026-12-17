@@ -265,7 +265,8 @@ fn native_capacity_static_statement_toobig_is_not_candidate_capacity() {
     // DELETE was never prepared: its preparation hits the limit inside the transaction, after the slot and
     // generation reads. A static statement's TooBig is FAILED, never a COMMITTED capacity answer.
     let delete = candidate(2, 2, vec![Mutation::Delete(NS, b"small".to_vec())]);
-    assert!(try_commit(&e, &delete).is_err());
+    let fail = try_commit(&e, &delete).expect_err("static statement TooBig must fail");
+    assert_eq!(fail.status(), busbar_plugin_sdk::types::Status::FAILED);
     e.connection()
         .set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, old)
         .unwrap();
@@ -283,7 +284,8 @@ fn native_capacity_unrelated_oversized_stored_row_is_failure() {
     bounded(&e);
     let mut attempt = candidate(2, 2, vec![put(b"small", b"value")]);
     attempt.predicates.push(exact(b"existing", &vec![1; 2048]));
-    assert!(try_commit(&e, &attempt).is_err());
+    let fail = try_commit(&e, &attempt).expect_err("oversized stored row must fail");
+    assert_eq!(fail.status(), busbar_plugin_sdk::types::Status::FAILED);
     e.connection()
         .set_limit(Limit::SQLITE_LIMIT_LENGTH, 1_000_000)
         .unwrap();
@@ -316,7 +318,8 @@ fn native_capacity_commit_failure_is_unknown_for_applied_conflict_and_time_guard
             }
             _ => {}
         }
-        assert!(try_commit(&e, &attempt).is_err());
+        let fail = try_commit(&e, &attempt).expect_err("commit-hook abort must fail");
+        assert_eq!(fail.status(), busbar_plugin_sdk::types::Status::FAILED);
         assert_eq!(commits.load(Ordering::SeqCst), 1, "the actual COMMIT ran");
         assert_eq!(snapshot(&e), before);
     }
@@ -337,7 +340,8 @@ fn native_capacity_disk_pressure_is_failure_without_effects() {
     let effects = (0u32..100)
         .map(|i| put(&i.to_le_bytes(), &[1; 1000]))
         .collect();
-    assert!(try_commit(&e, &candidate(1, 1, effects)).is_err());
+    let fail = try_commit(&e, &candidate(1, 1, effects)).expect_err("disk pressure must fail");
+    assert_eq!(fail.status(), busbar_plugin_sdk::types::Status::FAILED);
     assert_eq!(snapshot(&e), before);
 }
 
