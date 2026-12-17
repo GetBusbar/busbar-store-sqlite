@@ -391,11 +391,16 @@ fn a_first_commit_applies_and_a_replay_answers_the_recorded_verdict_at_its_origi
     assert_eq!(applied.code, wire::COMMIT_APPLIED);
     assert!(applied.observed_at.abs_diff(now(&e)) <= 5);
     assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+    // Backdate the recorded slot timestamp so replay proves it returns the stored time rather than now.
+    let recorded = applied.observed_at.saturating_sub(1_000);
+    e.connection()
+        .execute("UPDATE slots SET observed = ?1", [recorded as i64])
+        .unwrap();
     // The same candidate again: the recorded verdict at the recorded time, and nothing re-applied.
     let replay = commit(&e, &c);
     assert_eq!(
         (replay.code, replay.observed_at),
-        (wire::COMMIT_APPLIED, applied.observed_at)
+        (wire::COMMIT_APPLIED, recorded)
     );
     assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
 }
