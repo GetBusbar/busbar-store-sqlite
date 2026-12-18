@@ -792,7 +792,7 @@ fn a_live_writer_holding_the_file_in_wal_is_refused() {
     drop(live);
     let hooks = Hooks {
         on_conn: &|c| {
-            let timeout: u64 = c
+            let timeout: i64 = c
                 .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(timeout, 731);
