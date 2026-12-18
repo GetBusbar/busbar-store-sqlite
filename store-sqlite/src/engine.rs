@@ -49,6 +49,7 @@ const DELETE: &str = "DELETE FROM records WHERE namespace=?1 AND key=?2";
 // Nonempty prefixes keep the exact `substr`/`length` filter and add the implied BLOB
 // bounds `[prefix, successor)`, so SQLite seeks the run instead of visiting the namespace.
 // Empty prefixes use a length-only statement because substr(empty_blob,1,0) is NULL.
+const DELETE_LENGTH: &str = "DELETE FROM records WHERE namespace=?1 AND length(key)=?2";
 const DELETE_RANGE_FROM: &str =
     "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4 AND key>=?3";
 const DELETE_RANGE_WITHIN: &str = "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4 AND key>=?3 AND key<?5";
@@ -140,6 +141,10 @@ struct Statements<'c> {
     get: Option<rusqlite::CachedStatement<'c>>,
     put: Option<rusqlite::CachedStatement<'c>>,
     delete: Option<rusqlite::CachedStatement<'c>>,
+    delete_length: Option<rusqlite::CachedStatement<'c>>,
+    delete_from: Option<rusqlite::CachedStatement<'c>>,
+    delete_within: Option<rusqlite::CachedStatement<'c>>,
+    slots_close: Option<rusqlite::CachedStatement<'c>>,
 }
 
 impl<'c> Statements<'c> {
@@ -149,6 +154,10 @@ impl<'c> Statements<'c> {
             get: None,
             put: None,
             delete: None,
+            delete_length: None,
+            delete_from: None,
+            delete_within: None,
+            slots_close: None,
         }
     }
     fn get(&mut self) -> Result<&mut rusqlite::CachedStatement<'c>, Fail> {
@@ -259,6 +268,7 @@ fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
     Ok(lower && upper)
 }
 
+#[cfg(test)]
 pub(crate) fn delete_range(
     c: &Connection,
     ns: [u8; 16],
@@ -266,14 +276,22 @@ pub(crate) fn delete_range(
     length: i64,
     extended: &mut Vec<u8>,
 ) -> Result<usize, CandidateError> {
+    apply_range(&mut Statements::new(c), ns, prefix, length, extended)
+}
+
+fn apply_range(
+    st: &mut Statements<'_>,
+    ns: [u8; 16],
+    prefix: &[u8],
+    length: i64,
+    extended: &mut Vec<u8>,
+) -> Result<usize, CandidateError> {
     if prefix.is_empty() {
-        return candidate_statement(
-            c,
-            "DELETE FROM records WHERE namespace=?1 AND length(key)=?2",
-            &[&ns.as_slice(), &length],
-        )?
-        .raw_execute()
-        .map_err(|e| CandidateError::Other(db(e)));
+        let statement = cached(st.c, &mut st.delete_length, DELETE_LENGTH)?;
+        bind_all(statement, &[&ns.as_slice(), &length])?;
+        return statement
+            .raw_execute()
+            .map_err(|e| CandidateError::Other(db(e)));
     }
     let mut upper = [0; BOUND];
     // Increment the last non-FF byte and discard everything after it.
@@ -295,21 +313,21 @@ pub(crate) fn delete_range(
         None
     };
     let n = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
-    match bound {
-        Some(upper) => candidate_statement(
-            c,
-            DELETE_RANGE_WITHIN,
-            &[&ns.as_slice(), &n, &prefix, &length, &upper],
-        )?
-        .raw_execute(),
-        None => candidate_statement(
-            c,
-            DELETE_RANGE_FROM,
-            &[&ns.as_slice(), &n, &prefix, &length],
-        )?
-        .raw_execute(),
-    }
-    .map_err(|e| CandidateError::Other(db(e)))
+    let statement = match bound {
+        Some(upper) => {
+            let statement = cached(st.c, &mut st.delete_within, DELETE_RANGE_WITHIN)?;
+            bind_all(statement, &[&ns.as_slice(), &n, &prefix, &length, &upper])?;
+            statement
+        }
+        None => {
+            let statement = cached(st.c, &mut st.delete_from, DELETE_RANGE_FROM)?;
+            bind_all(statement, &[&ns.as_slice(), &n, &prefix, &length])?;
+            statement
+        }
+    };
+    statement
+        .raw_execute()
+        .map_err(|e| CandidateError::Other(db(e)))
 }
 
 /// Look one record up and hand its stored bytes, borrowed from the row, to `f`.
@@ -1056,16 +1074,6 @@ impl From<Fail> for CandidateError {
     }
 }
 
-fn candidate_statement<'a>(
-    c: &'a Connection,
-    sql: &str,
-    values: &[&dyn rusqlite::ToSql],
-) -> Result<rusqlite::CachedStatement<'a>, CandidateError> {
-    let mut statement = c.prepare_cached(sql).map_err(db)?;
-    bind_all(&mut statement, values)?;
-    Ok(statement)
-}
-
 /// Binds every parameter of `statement` from the candidate; a binding SQLite refuses keeps its native identity.
 fn bind_all(
     statement: &mut rusqlite::Statement<'_>,
@@ -1103,7 +1111,6 @@ fn apply(
     bound: &mut Vec<u8>,
     m: &Mut<'_>,
 ) -> Result<(), CandidateError> {
-    let tx = statements.c;
     match m.tag {
         wire::MUTATION_PUT => {
             let statement = statements.put()?;
@@ -1126,15 +1133,15 @@ fn apply(
         // G1: the store's per-writer delete of every slot row. The decode guarantees a 16-byte writer prefix (G2).
         wire::MUTATION_DELETE_RANGE if m.namespace == wire::SLOT_NS => {
             let writer = <[u8; 16]>::try_from(m.key).map_err(|_| corrupt())?;
-            tx.prepare_cached(SLOTS_CLOSE)
-                .and_then(|mut s| s.execute([writer.as_slice()]))
+            cached(statements.c, &mut statements.slots_close, SLOTS_CLOSE)?
+                .execute([writer.as_slice()])
                 .map(drop)
                 .map_err(|e| CandidateError::Other(db(e)))
         }
         wire::MUTATION_DELETE_RANGE => {
             // SQLite cannot hold a key with a byte length above i64::MAX, so none can match.
             match i64::try_from(m.exact_length) {
-                Ok(length) => delete_range(tx, m.namespace, m.key, length, bound).map(drop),
+                Ok(length) => apply_range(statements, m.namespace, m.key, length, bound).map(drop),
                 Err(_) => Ok(()),
             }
         }

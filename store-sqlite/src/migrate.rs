@@ -5,13 +5,13 @@
 //! `open` runs first: one marker read on the current path; else the 1.5.5 structure check and the recoverable count on a read-only connection, the journal-mode probe
 //! (live-writer check and lock in one), then one `BEGIN EXCLUSIVE` transaction: re-detect,
 //! recount, native DDL, R0 rows into IMPORT, verify both ways, SUMMARY, the 1.5.5 tables kept as
-//! `busbar155_*`, the stub, the marker, COMMIT. A kill before COMMIT leaves the file as it was.
+//! `busbar155_*`, the stub, the marker, COMMIT. A kill before COMMIT leaves the legacy data intact.
 
 use crate::cells::{self, table, Cell};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::store::IMPORT_NS;
 use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -48,7 +48,7 @@ pub(crate) enum Arm {
     Migrated,
 }
 
-/// Where a test stops, slows or bends the data step; production runs [`Hooks::NONE`]. `busy` is
+/// Where a test stops, slows or bends the data step; production runs [`Hooks::for_open`]. `busy` is
 /// every connection's busy timeout, `tries` and `pause` how often a peer re-detects and probes
 /// before LIVE_WRITER, `before_probe` runs between detect and the probe, `fail(step)` stops at a
 /// boundary of [`STEPS`], `after_convert` runs once the R0 rows are written, and `skip(tag, i)`
@@ -63,26 +63,28 @@ pub(crate) struct Hooks<'a> {
     pub(crate) skip: &'a dyn Fn(u8, u64) -> bool,
     #[cfg(test)]
     pub(crate) on_conn: &'a dyn Fn(&mut Connection),
+    #[cfg(test)]
+    pub(crate) on_recovery: &'a dyn Fn(),
 }
 
 impl Hooks<'static> {
-    /// The §A5 timings: a 10 s busy timeout, every second for 10 s.
-    pub(crate) const NONE: Self = Self {
-        busy: Duration::from_secs(10),
-        tries: 10,
-        pause: Duration::from_secs(1),
-        before_probe: &|_: &Path| {},
-        fail: &|_: &str| false,
-        after_convert: &|_: &Connection| {},
-        skip: &|_: u8, _: u64| false,
-        #[cfg(test)]
-        on_conn: &|_: &mut Connection| {},
-    };
+    /// Zero disables both SQLite's busy handler and the §A5 peer retry loop.
+    pub(crate) fn for_open(busy_timeout_ms: u64) -> Self {
+        Self {
+            busy: Duration::from_millis(busy_timeout_ms),
+            tries: if busy_timeout_ms == 0 { 1 } else { 10 },
+            pause: Duration::from_secs(1),
+            before_probe: &|_: &Path| {},
+            fail: &|_: &str| false,
+            after_convert: &|_: &Connection| {},
+            skip: &|_: u8, _: u64| false,
+            #[cfg(test)]
+            on_conn: &|_: &mut Connection| {},
+            #[cfg(test)]
+            on_recovery: &|| {},
+        }
+    }
 }
-
-/// The names 1.5.5's own drop predicate tests below schema v5 (text E).
-const DROPPED_BY_155: &str =
-    "usage_counters virtual_keys aws_credentials usage_ledger keys store_meta";
 
 /// The core-kind R0 tables read row for row: tag, table, primary key, the columns in R0 order.
 const ROWS: [(u8, &str, &str, &str); 4] = [
@@ -217,7 +219,7 @@ pub(crate) fn run_location(
             }
         }
         // Detect and the count run inside one read transaction, closed before the probe.
-        let found = inspect_file(file, hooks.busy);
+        let found = inspect_file(file, hooks);
         let done = match found {
             Ok(Ok(arm)) => return Ok(arm),
             Ok(Err(n0)) => {
@@ -227,7 +229,7 @@ pub(crate) fn run_location(
                 }
                 (hooks.before_probe)(file);
                 step(hooks, "probe")?;
-                probe(file, hooks.busy).and_then(|c| transact(c, env, admitted, hooks))
+                probe(file, env, admitted, hooks)
             }
             Err(e) => Err(e),
         };
@@ -307,12 +309,14 @@ fn inspect_sql(e: rusqlite::Error) -> InspectError {
     }
 }
 
-fn inspect_file(file: &Path, busy: Duration) -> Result<Result<Arm, u64>, String> {
-    let mut c = open(file, OpenFlags::SQLITE_OPEN_READ_ONLY, busy)?;
+fn inspect_file(file: &Path, hooks: &Hooks<'_>) -> Result<Result<Arm, u64>, String> {
+    let mut c = open(file, OpenFlags::SQLITE_OPEN_READ_ONLY, hooks.busy)?;
     match inspect_tx(&mut c) {
         Err(InspectError::ReadonlyRollback(_)) => {
             drop(c);
-            let mut rw = open(file, OpenFlags::SQLITE_OPEN_READ_WRITE, busy)?;
+            #[cfg(test)]
+            (hooks.on_recovery)();
+            let mut rw = open(file, OpenFlags::SQLITE_OPEN_READ_WRITE, hooks.busy)?;
             inspect_tx(&mut rw).map_err(InspectError::into_string)
         }
         other => other.map_err(InspectError::into_string),
@@ -331,9 +335,11 @@ fn inspect_tx(c: &mut Connection) -> Result<Result<Arm, u64>, InspectError> {
     Ok(found)
 }
 
-fn schema_names(c: &Connection) -> Result<Vec<String>, InspectError> {
+fn schema_names(c: &Connection) -> Result<Vec<(String, bool)>, InspectError> {
     let mut st = c
-        .prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 257")
+        .prepare(
+            "SELECT name,type='table' FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 257",
+        )
         .map_err(inspect_sql)?;
     let mut rows = st.query([]).map_err(inspect_sql)?;
     let mut names = Vec::new();
@@ -352,7 +358,7 @@ fn schema_names(c: &Connection) -> Result<Vec<String>, InspectError> {
                     .into(),
             ));
         }
-        names.push(name);
+        names.push((name, row.get(1).map_err(inspect_sql)?));
     }
     Ok(names)
 }
@@ -399,6 +405,16 @@ fn detect_raw(c: &Connection) -> Result<Option<Arm>, InspectError> {
         .query_row("PRAGMA application_id", [], |r| r.get(0))
         .map_err(inspect_sql)?;
     let names = schema_names(c)?;
+    // user_version is application-defined. Require the historical key and companion tables
+    // before giving advice, especially when 1.5.5 would drop the pre-v5 tables on open.
+    let has = |table: &str| {
+        names
+            .iter()
+            .any(|(name, is_table)| *is_table && name == table)
+    };
+    let old_keys = has("virtual_keys")
+        && (has("usage_counters") || has("usage_ledger") || has("aws_credentials"));
+    let keys = has("keys") && has(BOOKKEEPING);
     match version {
         0 if names.is_empty() && application_id == 0 => Ok(Some(Arm::Fresh)),
         0 if names.is_empty() => Err(InspectError::Message(format!(
@@ -414,14 +430,14 @@ fn detect_raw(c: &Connection) -> Result<Option<Arm>, InspectError> {
                 Some((name, _)) => Err(InspectError::Message(format!("UNKNOWN: this sqlite store says schema v6, but its structure differs from busbar 1.5.5's at `{name}`; nothing was written"))),
             }
         }
-        1..=4 if names.iter().any(|n| DROPPED_BY_155.split(' ').any(|d| d == n)) => Err(InspectError::Message(format!(
+        1..=4 if application_id == 0 && (old_keys || keys) => Err(InspectError::Message(format!(
             "UNSUPPORTED: this sqlite store is schema v{version}, from before busbar 1.5.0. \
              busbar 1.5.5 deletes these tables when it opens the file, and 1.6.0 cannot read \
              them, so 'upgrade to 1.5.5 first' would erase this data. Back up the file now and \
              export what you need with your own tools; then start 1.5.5 on it, or start 1.6.0 \
              on a new store"
         ))),
-        1..=5 => Err(InspectError::Message(format!("UNSUPPORTED: sqlite schema v{version} is busbar 1.5.0-1.5.4: start 1.5.5 once on this file, stop it, then start 1.6.0"))),
+        5 if application_id == 0 && keys && has("store_revision") && has("credentials") => Err(InspectError::Message(format!("UNSUPPORTED: sqlite schema v{version} is busbar 1.5.0-1.5.4: start 1.5.5 once on this file, stop it, then start 1.6.0"))),
         _ => Err(InspectError::Message(format!("UNKNOWN: this SQLite file holds no busbar store this build knows (user_version {version}, no native marker); nothing was written"))),
     }
 }
@@ -549,30 +565,41 @@ fn recoverable(c: &Connection) -> Result<u64, String> {
 
 /// The journal-mode probe, the live-writer check and lock in one: a running 1.5.5 holds the file
 /// in WAL for life, so leaving WAL fails while it runs, idle or not.
-fn probe(file: &Path, busy: Duration) -> Result<Connection, String> {
-    let c = open(file, OpenFlags::SQLITE_OPEN_READ_WRITE, busy)?;
-    let pragma = |sql| {
+fn probe(file: &Path, env: &mut Env<'_>, admitted: u64, hooks: &Hooks<'_>) -> Result<Arm, String> {
+    let mut c = open(file, OpenFlags::SQLITE_OPEN_READ_WRITE, hooks.busy)?;
+    let pragma = |c: &Connection, sql: &str| {
         c.query_row(sql, [], |r| r.get::<_, String>(0))
             .map_err(store)
     };
-    pragma("PRAGMA locking_mode = EXCLUSIVE")?;
-    match pragma("PRAGMA journal_mode = DELETE")?.eq_ignore_ascii_case("delete") {
-        true => Ok(c),
-        false => Err(LIVE.to_owned()),
+    pragma(&c, "PRAGMA locking_mode = EXCLUSIVE")?;
+    let was_wal = pragma(&c, "PRAGMA journal_mode")?.eq_ignore_ascii_case("wal");
+    if !pragma(&c, "PRAGMA journal_mode = DELETE")?.eq_ignore_ascii_case("delete") {
+        return Err(LIVE.to_owned());
     }
+    let result = transact(&mut c, env, admitted, hooks);
+    // WAL is persistent and the probe runs outside the transaction. Restore it under the
+    // same exclusive lock after rollback, including a re-detection that found a peer's store.
+    if was_wal && result != Ok(Arm::Migrated) {
+        let restored = c.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0));
+        if !matches!(&restored, Ok(mode) if mode.eq_ignore_ascii_case("wal")) {
+            return Err(format!(
+                "STORE: failed to restore SQLite WAL mode ({restored:?}); file state is unknown — inspect the file before retrying"
+            ));
+        }
+    }
+    result
 }
 
-/// The one transaction. Every exit before COMMIT rolls back and closes the migration connection
-/// (dropping its EXCLUSIVE lock); the connection never enters WAL.
+/// The one transaction. Every exit before COMMIT rolls back before the probe releases its lock.
 fn transact(
-    mut c: Connection,
+    c: &mut Connection,
     env: &mut Env<'_>,
     admitted: u64,
     hooks: &Hooks<'_>,
 ) -> Result<Arm, String> {
     step(hooks, "lock")?;
     #[cfg(test)]
-    (hooks.on_conn)(&mut c);
+    (hooks.on_conn)(c);
     let tx = c.transaction_with_behavior(TransactionBehavior::Exclusive);
     let tx = tx.map_err(store)?;
     let conn: &Connection = &tx;
@@ -823,25 +850,60 @@ fn blob<'a>(row: &'a rusqlite::Row<'_>, index: usize, name: &str) -> rusqlite::R
         .map_err(|_| rusqlite::Error::InvalidColumnType(index, name.into(), value.data_type()))
 }
 
+/// Compare BLOBs byte for byte in SQLite. A missing record has a NULL value in the
+/// left join. Unused parameter pairs in the final or byte-limited batch are NULL too.
+fn verify_source(c: &Connection, legacy: &[Legacy]) -> Result<(), String> {
+    const BATCH: usize = 64;
+    const BYTES: usize = 1 << 20;
+    let pairs = "(?,?),".repeat(BATCH - 1);
+    let sql = format!(
+        "WITH expected(k,v) AS (VALUES {pairs}(?,?))
+         SELECT expected.k FROM expected LEFT JOIN records AS r
+         ON r.namespace=? AND r.key=expected.k
+         WHERE expected.k IS NOT NULL AND r.value IS NOT expected.v LIMIT 1"
+    );
+    let mut lookup = c.prepare(&sql).map_err(store)?;
+    let check = |st: &mut rusqlite::Statement<'_>| {
+        st.raw_bind_parameter(2 * BATCH + 1, IMPORT_NS.as_slice())
+            .map_err(store)?;
+        let mut rows = st.raw_query();
+        if let Some(row) = rows.next().map_err(store)? {
+            let tag = cells::tag_of(blob(row, 0, "key").map_err(store)?).unwrap_or(0);
+            return Err(verify_text(tag, "a 1.5.5 row is missing or differs"));
+        }
+        Ok(())
+    };
+    let (mut count, mut bytes) = (0, 0);
+    convert(c, legacy, &|_, _| false, &mut |_, key, value| {
+        // A single large row may exceed BYTES, but never stage a batch of such rows.
+        let size = key.len() + value.len();
+        if count == BATCH || (count > 0 && bytes + size > BYTES) {
+            check(&mut lookup)?;
+            lookup.clear_bindings();
+            count = 0;
+            bytes = 0;
+        }
+        lookup
+            .raw_bind_parameter(2 * count + 1, key)
+            .map_err(store)?;
+        lookup
+            .raw_bind_parameter(2 * count + 2, value)
+            .map_err(store)?;
+        count += 1;
+        bytes += size;
+        Ok(())
+    })?;
+    if count > 0 {
+        check(&mut lookup)?;
+    }
+    Ok(())
+}
+
 /// Verify both ways (§A5): every R0 row the source holds is in IMPORT byte for byte; IMPORT holds exactly as many
 /// rows as were written, per tag, and as many legacy rows of each table as that table holds. Answers `source_rows`
 /// per tag (the legacy tag: the rows of every legacy table).
 fn verify(c: &Connection, legacy: &[Legacy], emitted: &[u64; TAGS]) -> Result<[i64; TAGS], String> {
-    let lookup = "SELECT value FROM records WHERE namespace=?1 AND key=?2";
-    let mut lookup = c.prepare(lookup).map_err(store)?;
-    convert(c, legacy, &|_, _| false, &mut |tag, key, value| {
-        let matches = lookup
-            .query_row(params![IMPORT_NS.as_slice(), key], |r| {
-                Ok(blob(r, 0, "value")? == value)
-            })
-            .optional()
-            .map_err(store)?;
-        if matches == Some(true) {
-            Ok(())
-        } else {
-            Err(verify_text(tag, "a 1.5.5 row is missing or differs"))
-        }
-    })?;
+    verify_source(c, legacy)?;
     let (mut rows, mut heads) = ([0u64; TAGS], 0usize);
     let mut per_table = vec![0u64; legacy.len()];
     let scan = "SELECT key,value FROM records WHERE namespace=?1";

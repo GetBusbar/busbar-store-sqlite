@@ -48,8 +48,12 @@ pub(crate) fn config_text(text: &str) -> String {
 #[cold]
 #[inline(never)]
 pub(crate) fn random16(h: &impl HostExt) -> Result<[u8; 16], String> {
-    h.random::<16>()
-        .map_err(|_| "STORE: the host's random source is unavailable".to_owned())
+    h.random::<16>().map_err(|_| random_unavailable())
+}
+
+#[cold]
+pub(crate) fn random_unavailable() -> String {
+    "STORE: the host's random source is unavailable".to_owned()
 }
 
 /// One link of the migration's SHA-256 chain: the digest of `prev`, then the length-prefixed `key` and `value`
