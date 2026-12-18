@@ -75,13 +75,17 @@ pub(crate) fn open_store(
     Engine::open_location(settings, budget, &mut *env.mint, location)
 }
 
-fn entropy(h: &impl HostExt) -> Result<[u8; 16], String> {
-    loop {
-        let id = cold::random16(h)?;
+pub(crate) fn entropy(
+    mut draw: impl FnMut() -> Result<[u8; 16], String>,
+) -> Result<[u8; 16], String> {
+    // A faulty host can report success while repeatedly returning the reserved zero identity.
+    for _ in 0..8 {
+        let id = draw()?;
         if id != [0; 16] {
             return Ok(id);
         }
     }
+    Err(cold::random_unavailable())
 }
 
 impl SqliteStore {
@@ -115,7 +119,7 @@ impl Plugin for SqliteStore {
         };
         let h = cx.services();
         let mut gate = |n: u64| migrate_admit(cx, n).map_err(|f| cold::config_text(f.text()));
-        let mut mint = || entropy(h);
+        let mut mint = || entropy(|| cold::random16(h));
         let mut chain =
             |prev: &[u8; 32], key: &[u8], value: &[u8]| cold::chain(h, prev, key, value);
         let location = settings.location()?;
@@ -128,7 +132,7 @@ impl Plugin for SqliteStore {
                 mint: &mut mint,
                 chain: &mut chain,
             },
-            &Hooks::NONE,
+            &Hooks::for_open(settings.busy_timeout_ms),
         )?;
         if engine.memory {
             h.log(

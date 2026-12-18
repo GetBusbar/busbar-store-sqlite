@@ -32,6 +32,12 @@
     }
   },
   "if": {
+    "properties": {
+      "busy_timeout_ms": {
+        "minimum": 0,
+        "maximum": 25000
+      }
+    },
     "propertyNames": {
       "enum": [
         "db_path",
