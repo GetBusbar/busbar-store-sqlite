@@ -168,6 +168,23 @@ fn a_commit_prepares_each_statement_once_and_stages_no_generations_on_the_heap()
 }
 
 #[test]
+fn a_commit_reuses_its_range_delete_statement() {
+    let e = engine();
+    let ranges = |seq, n: u8| {
+        candidate(
+            1,
+            seq,
+            (0..n).map(|i| Mutation::Range(NS, vec![i], 4)).collect(),
+        )
+    };
+    assert_eq!(code(&e, &ranges(1, 8)), wire::COMMIT_APPLIED);
+    assert_eq!(
+        commit_calls(&e, &ranges(2, 1)),
+        commit_calls(&e, &ranges(3, 8))
+    );
+}
+
+#[test]
 fn a_long_range_prefix_bound_is_no_fresh_buffer() {
     let e = engine();
     let range = |seq, len| candidate(1, seq, vec![Mutation::Range(NS, vec![b'p'; len], 175)]);

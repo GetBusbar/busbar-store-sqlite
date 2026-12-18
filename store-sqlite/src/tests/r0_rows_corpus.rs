@@ -14,10 +14,9 @@
 
 use crate::cells::{self, Cell};
 use crate::migrate::Arm;
-use crate::migrate_tests::{admit, go, import, path_text, quick};
+use crate::migrate_tests::{admit, go, import, path_text, quick, ScratchDb};
 use busbar_plugin_sdk::store as wire;
 use rusqlite::Connection;
-use std::path::PathBuf;
 
 /// The engine corpus cases that have records: the case name, its 1.5.5 script and the engine's rows.
 const CASES: [(&str, &str, &str); 2] = [
@@ -108,17 +107,8 @@ fn expected(tsv: &str) -> Vec<String> {
     lines
 }
 
-fn build(case: &str, script: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "sqlite-corpus-{case}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("governance.db");
+fn build(script: &str) -> ScratchDb {
+    let path = ScratchDb::new();
     let c = Connection::open(&path).unwrap();
     c.execute_batch(script).unwrap();
     path
@@ -129,7 +119,7 @@ fn build(case: &str, script: &str) -> PathBuf {
 #[test]
 fn corpus_rows_match_engine() {
     for (case, script, tsv) in CASES {
-        let path = build(case, script);
+        let path = build(script);
         assert_eq!(
             go(path_text(&path), &mut admit, &quick()),
             Ok(Arm::Migrated),

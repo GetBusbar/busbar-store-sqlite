@@ -44,12 +44,19 @@ pub(crate) fn config_text(text: &str) -> String {
     format!("CONFIG: {text}")
 }
 
+/// The open's failure text when a host service is unavailable.
+#[cold]
+#[inline(never)]
+pub(crate) fn store_text(text: &str) -> String {
+    format!("STORE: {text}")
+}
+
 /// One draw from the host's random source (open-time only); the caller rejects an all-zero identity.
 #[cold]
 #[inline(never)]
 pub(crate) fn random16(h: &impl HostExt) -> Result<[u8; 16], String> {
     h.random::<16>()
-        .map_err(|_| "STORE: the host's random source is unavailable".to_owned())
+        .map_err(|_| store_text("the host's random source is unavailable"))
 }
 
 /// One link of the migration's SHA-256 chain: the digest of `prev`, then the length-prefixed `key` and `value`

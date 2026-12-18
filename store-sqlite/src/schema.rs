@@ -229,15 +229,6 @@ pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
         .to_str()
         .filter(|s| !s.contains('\0'))
         .ok_or(Error::Unsupported)?;
-    if text == ":memory:" {
-        return Ok((
-            Location {
-                path: input.to_owned(),
-                create,
-            },
-            true,
-        ));
-    }
     let path = if let Some(uri) = text.strip_prefix("file:") {
         // SQLite ends a URI at its `#` fragment and ignores the fragment.
         let uri = uri.split_once('#').map_or(uri, |(uri, _)| uri);
@@ -261,9 +252,7 @@ pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
         } else {
             name
         };
-        if mode == Some("memory")
-            || (name == ":memory:" && matches!(mode, None | Some("rw" | "rwc")))
-        {
+        if mode == Some("memory") {
             return Ok((
                 Location {
                     path: PathBuf::from(":memory:"),
@@ -308,6 +297,10 @@ pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
     } else {
         input.to_owned()
     };
+    // SQLite recognizes the exact special filename after URI decoding, before path resolution.
+    if path.as_os_str() == ":memory:" {
+        return Ok((Location { path, create: true }, true));
+    }
     // `file:` with no name, or a path without a file name, names no file on any host (open could only refuse it).
     if path.as_os_str().is_empty()
         || path.to_str().is_none_or(|s| s.contains('\0'))
