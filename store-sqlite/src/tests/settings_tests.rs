@@ -182,6 +182,15 @@ fn the_schema_and_open_agree_on_every_bag() {
         (r#"{"busy_timeout_ms":25001}"#, true),
         (r#"{"db_path":"gov.db","busy_timeout_ms":60000}"#, true),
         (r#"{"busy_timeout_ms":2147483647}"#, true),
+        (
+            r#"{"busy_timeout_ms":2147483647,"input_budget_bytes":16777215}"#,
+            true,
+        ),
+        (r#"{"busy_timeout_ms":-1,"input_budget_bytes":1}"#, true),
+        (r#"{"busy_timeout_ms":25001,"input_budget_bytes":0}"#, false),
+        (r#"{"busy_timeout_ms":25000,"input_budget_bytes":1}"#, false),
+        (r#"{"busy_timeout_ms":0,"input_budget_bytes":1}"#, false),
+        (r#"{"busy_timeout_ms":null,"input_budget_bytes":1}"#, false),
         (r#"{"input_budget_bytes":0}"#, false),
         (r#"[]"#, false),
     ];
@@ -402,7 +411,7 @@ fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens(
 }
 
 /// s1 (designer 1, STORE-ATOMIC-POINTS 21:44): the schema's minimum for `input_budget_bytes` equals `max_out`, pinned to
-/// the const `open`'s floor reads. It is stated for a current bag (only the keys 1.6 reads); a 1.5.x bag keeps the
+/// the const `open`'s floor reads. It is stated for a current bag (no keys converted or dropped); a 1.5.x bag keeps the
 /// positive minimum, because settle drops its budget under `max_out` and the upgraded bag opens (u1), and core
 /// validates the bag against this schema before `open`.
 #[test]
@@ -415,8 +424,11 @@ fn the_schema_minimum_for_a_current_bag_is_max_out() {
     );
     assert_eq!(
         schema["if"],
-        serde_json::json!({"propertyNames": {"enum": ["db_path", "busy_timeout_ms", "input_budget_bytes"]}}),
-        "the max_out minimum binds every bag that holds only the keys 1.6 reads"
+        serde_json::json!({
+            "propertyNames": {"enum": ["db_path", "busy_timeout_ms", "input_budget_bytes"]},
+            "properties": {"busy_timeout_ms": {"minimum": 0, "maximum": MAX_BUSY_MS}}
+        }),
+        "the max_out minimum applies when settlement keeps every key unchanged"
     );
 }
 

@@ -1855,6 +1855,28 @@ fn test_cold_chain(prev: &[u8; 32], key: &[u8], value: &[u8]) -> Result<[u8; 32]
 }
 
 #[test]
+fn identity_draw_retries_zero_but_fails_if_the_source_stays_zero() {
+    let mut draws = [[0; 16], DATASET].into_iter();
+    assert_eq!(
+        crate::door::entropy(|| Ok(draws.next().unwrap())),
+        Ok(DATASET)
+    );
+
+    let mut attempts = 0;
+    let error = crate::door::entropy(|| {
+        attempts += 1;
+        assert!(attempts <= 8);
+        Ok([0; 16])
+    })
+    .unwrap_err();
+    assert_eq!(attempts, 8);
+    assert_eq!(
+        crate::door::fail_of(error).code(),
+        busbar_plugin_sdk::fail::failed::F_UNAVAILABLE
+    );
+}
+
+#[test]
 fn end_to_end_migration_cold_chain_and_open_location_handoff() {
     use busbar_plugin_sdk::host::{crypto_status, CryptoRet, Host, HostFns, RawLent};
 
@@ -1902,9 +1924,8 @@ fn end_to_end_migration_cold_chain_and_open_location_handoff() {
 
     let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
     chmod_0600(&path);
-    let dir = path.parent().expect("scratch parent").to_path_buf();
     let settings = settle(
-        serde_json::json!({ "db_path": path })
+        serde_json::json!({ "db_path": path.as_ref() })
             .to_string()
             .as_bytes(),
     )
@@ -1965,7 +1986,6 @@ fn end_to_end_migration_cold_chain_and_open_location_handoff() {
     assert_eq!(get(&e, b"post-migrate"), Some(b"ok".to_vec()));
 
     drop(e);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A group- or world-accessible 1.5.5 file is refused by `opened`'s owner-only check before the data step: the gate is
@@ -1976,9 +1996,8 @@ fn a_group_or_world_accessible_155_file_is_refused_before_the_data_step_writes()
     use std::os::unix::fs::PermissionsExt;
 
     let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
-    let dir = path.parent().expect("scratch parent").to_path_buf();
     let settings = settle(
-        serde_json::json!({ "db_path": path })
+        serde_json::json!({ "db_path": path.as_ref() })
             .to_string()
             .as_bytes(),
     )
@@ -2039,7 +2058,6 @@ fn a_group_or_world_accessible_155_file_is_refused_before_the_data_step_writes()
     };
     assert!(!e.memory);
     drop(e);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
