@@ -85,7 +85,7 @@ pub(crate) fn entropy(
             return Ok(id);
         }
     }
-    Err(cold::random_unavailable())
+    Err(cold::store_text("the host's random source is unavailable"))
 }
 
 impl SqliteStore {
