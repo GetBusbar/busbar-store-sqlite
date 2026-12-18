@@ -32,19 +32,48 @@ const V155_TABLES: [&str; 8] = [
     "audit_log",
 ];
 
-pub(crate) fn scratch(fixture: &str) -> PathBuf {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sqlite-migrate-{}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("governance.db");
+/// Own the whole directory so SQLite sidecars and sibling files go away with the database.
+pub(crate) struct ScratchDb(PathBuf);
+
+impl ScratchDb {
+    pub(crate) fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sqlite-migrate-{}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir.join("governance.db"))
+    }
+}
+
+impl std::ops::Deref for ScratchDb {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for ScratchDb {
+    fn as_ref(&self) -> &Path {
+        self
+    }
+}
+
+impl Drop for ScratchDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+pub(crate) fn scratch(fixture: &str) -> ScratchDb {
+    let path = ScratchDb::new();
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
@@ -57,10 +86,9 @@ pub(crate) fn scratch(fixture: &str) -> PathBuf {
 
 pub(crate) fn quick() -> Hooks<'static> {
     Hooks {
-        busy: Duration::from_millis(200),
         tries: 2,
         pause: Duration::from_millis(50),
-        ..Hooks::NONE
+        ..Hooks::for_open(200)
     }
 }
 
@@ -108,7 +136,7 @@ pub(crate) fn path_text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-/// Every object, `user_version`, and every row of every table but `meta` (its dataset ids are
+/// Every object, journal mode, `user_version`, and every row of every table but `meta` (its dataset ids are
 /// random per migration), each table's rows sorted.
 fn dump(path: &Path) -> Vec<String> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -117,6 +145,10 @@ fn dump(path: &Path) -> Vec<String> {
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap()
     )];
+    out.push(
+        c.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap(),
+    );
     let objects: Vec<(String, String, Option<String>)> = c
         .prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")
         .unwrap()
@@ -473,6 +505,11 @@ fn a_kill_at_each_step_converges_on_the_uninterrupted_result() {
     let seen = RefCell::new(Vec::<String>::new());
     for stop in STEPS {
         let path = scratch(RECOVERABLE);
+        let mode: String = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
         let original = dump(&path);
         let fail = |step: &str| {
             seen.borrow_mut().push(step.to_owned());
@@ -543,6 +580,59 @@ fn verify_refuses_an_altered_row_and_a_skipped_row() {
     }
 }
 
+#[test]
+fn verification_checks_later_batches_and_the_partial_tail() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Arc;
+
+    let path = scratch(RECOVERABLE);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<130)
+             INSERT INTO denylist(sub) SELECT printf('batch-%03d',i) FROM n",
+        )
+        .unwrap();
+    let original = dump(&path);
+    let alter = |c: &Connection| {
+        let key = cells::key(table::DENY, &[Cell::Text("batch-130")]);
+        let value = cells::value(&[Cell::Text("batch-130"), Cell::Text("changed"), Cell::Int(0)]);
+        assert_eq!(
+            c.execute(
+                "UPDATE records SET value=? WHERE namespace=? AND key=?",
+                rusqlite::params![value, IMPORT_NS.as_slice(), key]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    let hooks = Hooks {
+        after_convert: &alter,
+        ..quick()
+    };
+    let refusal = go(path_text(&path), &mut admit, &hooks).unwrap_err();
+    assert!(refusal.starts_with("VERIFY:"), "{refusal}");
+    assert_eq!(dump(&path), original);
+
+    let queries = Arc::new(AtomicU64::new(0));
+    let trace = |c: &mut Connection| {
+        let queries = Arc::clone(&queries);
+        let count = move |event: TraceEvent<'_>| {
+            if matches!(event, TraceEvent::Stmt(_, sql) if sql.starts_with("WITH expected(")) {
+                queries.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        c.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count))
+            .unwrap();
+    };
+    let hooks = Hooks {
+        on_conn: &trace,
+        ..quick()
+    };
+    assert_eq!(go(path_text(&path), &mut admit, &hooks), Ok(Arm::Migrated));
+    assert_eq!(queries.load(Ordering::Relaxed), 3);
+}
+
 /// Reds (3), (4), (5): the marker verdict, before any 1.5.5 name is read; nothing written.
 #[test]
 fn the_marker_verdict_refuses_newer_older_and_unparseable_markers() {
@@ -574,29 +664,27 @@ fn the_marker_verdict_refuses_newer_older_and_unparseable_markers() {
     }
 }
 
-/// Red (6): older than 1.5.5 is refused by 1.5.5's own drop predicate; nothing written.
+/// Recognizable older stores get upgrade advice or a warning about 1.5.5's destructive drop.
 #[test]
 fn stores_older_than_155_are_refused_with_text_e_or_k() {
     for (version, ddl, text) in [
         (
             5,
-            "CREATE TABLE keys(id TEXT)",
+            include_str!("../../tests/fixtures/released-1.0.6.sql"),
             "start 1.5.5 once on this file",
         ),
-        (3, "CREATE TABLE keys(id TEXT)", "would erase this data"),
         (
-            2,
-            "CREATE TABLE virtual_keys(id TEXT)",
+            3,
+            "CREATE TABLE keys(id TEXT); CREATE TABLE store_meta(k TEXT, v TEXT)",
             "would erase this data",
         ),
         (
-            4,
-            "CREATE TABLE unrelated(id TEXT)",
-            "start 1.5.5 once on this file",
+            2,
+            "CREATE TABLE virtual_keys(id TEXT); CREATE TABLE usage_ledger(bucket_id TEXT)",
+            "would erase this data",
         ),
     ] {
-        let path = scratch(NO_CREDENTIALS);
-        std::fs::remove_file(&path).unwrap();
+        let path = ScratchDb::new();
         {
             let c = Connection::open(&path).unwrap();
             c.execute_batch(&format!("{ddl}; PRAGMA user_version = {version};"))
@@ -609,6 +697,27 @@ fn stores_older_than_155_are_refused_with_text_e_or_k() {
         assert!(refusal.contains(text), "v{version}: {refusal}");
         assert!(refusal.contains(&format!("v{version}")), "{refusal}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_foreign_user_version_does_not_identify_a_busbar_store() {
+    for version in 1..=5 {
+        for ddl in [
+            "CREATE TABLE unrelated(id TEXT)",
+            "CREATE TABLE keys(id TEXT)",
+        ] {
+            let path = ScratchDb::new();
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!("{ddl}; PRAGMA user_version = {version}"))
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let refusal = go(path_text(&path), &mut admit, &quick()).unwrap_err();
+            assert!(refusal.starts_with("UNKNOWN:"), "{refusal}");
+            assert!(!refusal.contains("1.5.5"), "{refusal}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 }
 
@@ -660,8 +769,20 @@ fn a_live_writer_holding_the_file_in_wal_is_refused() {
     );
     assert_eq!(count(&live, "keys"), 4);
     let before = std::fs::read(&path).unwrap();
-    let refusal = go(path_text(&path), &mut admit, &quick()).unwrap_err();
+    let attempts = std::cell::Cell::new(0);
+    let hooks = Hooks {
+        fail: &|step| {
+            if step == "detect" {
+                attempts.set(attempts.get() + 1);
+            }
+            false
+        },
+        ..Hooks::for_open(0)
+    };
+    assert_eq!(hooks.busy, Duration::ZERO);
+    let refusal = go(path_text(&path), &mut admit, &hooks).unwrap_err();
     assert!(refusal.starts_with("LIVE_WRITER"), "{refusal}");
+    assert_eq!(attempts.get(), 1, "zero timeout must not retry the probe");
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(
         count(&live, "keys"),
@@ -669,10 +790,16 @@ fn a_live_writer_holding_the_file_in_wal_is_refused() {
         "the live writer still reads its store"
     );
     drop(live);
-    assert_eq!(
-        go(path_text(&path), &mut admit, &quick()),
-        Ok(Arm::Migrated)
-    );
+    let hooks = Hooks {
+        on_conn: &|c| {
+            let timeout: u64 = c
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(timeout, 731);
+        },
+        ..Hooks::for_open(731)
+    };
+    assert_eq!(go(path_text(&path), &mut admit, &hooks), Ok(Arm::Migrated));
 }
 
 /// Red (16): two 1.6.0 nodes booted together on one store: one migrates, the other waits on the
@@ -681,10 +808,9 @@ fn a_live_writer_holding_the_file_in_wal_is_refused() {
 fn two_nodes_booted_together_migrate_once() {
     let path = scratch(RECOVERABLE);
     let hooks = || Hooks {
-        busy: Duration::from_secs(10),
         tries: 20,
         pause: Duration::from_millis(100),
-        ..Hooks::NONE
+        ..Hooks::for_open(10_000)
     };
     let arms: Vec<Result<Arm, String>> = std::thread::scope(|s| {
         let (notify_a, wait_a) = std::sync::mpsc::channel();
@@ -752,7 +878,7 @@ fn unsupported_uri_cannot_migrate_a_legacy_file() {
 /// data-step outage, and nothing is written.
 #[test]
 fn a_foreign_meta_table_without_the_marker_columns_is_unknown() {
-    let path = scratch(RECOVERABLE).with_file_name("foreign.db");
+    let path = ScratchDb::new();
     Connection::open(&path)
         .unwrap()
         .execute_batch("CREATE TABLE meta(name TEXT, data TEXT); INSERT INTO meta VALUES('a','b');")
@@ -766,7 +892,7 @@ fn a_foreign_meta_table_without_the_marker_columns_is_unknown() {
 
 #[test]
 fn an_empty_catalog_sqlite_file_with_nonzero_application_id_is_refused() {
-    let path = scratch(NO_CREDENTIALS).with_file_name("app-id.db");
+    let path = ScratchDb::new();
     {
         let c = Connection::open(&path).unwrap();
         c.execute_batch("PRAGMA application_id = 12345; CREATE TABLE tmp(x); DROP TABLE tmp;")
@@ -791,21 +917,49 @@ fn a_hot_rollback_journal_is_recovered_during_migration() {
             .unwrap(),
         "delete"
     );
-    conn.execute_batch("BEGIN EXCLUSIVE; UPDATE store_revision SET revision = 999 WHERE id = 0;")
+    let revision = |c: &Connection| {
+        c.query_row(
+            "SELECT revision FROM store_revision WHERE id = 0",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let committed = revision(&conn);
+    assert_ne!(committed, 999);
+    conn.execute_batch("PRAGMA synchronous = FULL; BEGIN EXCLUSIVE; UPDATE store_revision SET revision = 999 WHERE id = 0;")
         .unwrap();
-    assert!(
-        src_journal.exists() && std::fs::metadata(&src_journal).unwrap().len() > 0,
-        "SQLite must write a non-empty hot rollback journal on disk during the open exclusive tx"
+    // Spill the dirty page before copying. A journal alone can still have a zero header
+    // while the uncommitted revision lives only in SQLite's page cache.
+    conn.cache_flush().unwrap();
+    let journal = std::fs::read(&src_journal).unwrap();
+    assert!(journal.len() > 512);
+    assert_eq!(
+        &journal[..8],
+        &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
     );
 
-    let dst = scratch(RECOVERABLE);
+    let dst = ScratchDb::new();
     let dst_journal = PathBuf::from(format!("{}-journal", dst.display()));
     std::fs::copy(&src, &dst).unwrap();
-    std::fs::copy(&src_journal, &dst_journal).unwrap();
+    assert_eq!(revision(&Connection::open(&dst).unwrap()), 999);
+    std::fs::write(&dst_journal, journal).unwrap();
     drop(conn);
 
-    assert_eq!(go(path_text(&dst), &mut admit, &quick()), Ok(Arm::Migrated));
-    assert!(!import(&dst).is_empty());
+    let recovered = std::cell::Cell::new(false);
+    let hooks = Hooks {
+        on_recovery: &|| recovered.set(true),
+        ..quick()
+    };
+    assert_eq!(go(path_text(&dst), &mut admit, &hooks), Ok(Arm::Migrated));
+    assert!(
+        recovered.get(),
+        "inspection must encounter SQLITE_READONLY_ROLLBACK"
+    );
+    let key = cells::key(table::REVISION, &[Cell::Int(0)]);
+    let rows = import(&dst);
+    let (_, value) = rows.iter().find(|(k, _)| *k == key).expect("revision");
+    assert_eq!(cells::decode(value).unwrap(), [Cell::Int(committed)]);
 }
 
 #[test]
@@ -859,15 +1013,14 @@ fn migration_commit_error_reports_unknown_outcome_not_nothing_written() {
     use std::sync::Arc;
 
     let path = scratch(RECOVERABLE);
+    let original = dump(&path);
     let commits = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&commits);
     let on_conn = move |conn: &mut Connection| {
         let seen = Arc::clone(&seen);
-        conn.commit_hook(Some(move || {
-            seen.fetch_add(1, Ordering::SeqCst);
-            true
-        }))
-        .unwrap();
+        // Veto only the migration COMMIT. Restoring WAL can commit a header change.
+        conn.commit_hook(Some(move || seen.fetch_add(1, Ordering::SeqCst) == 0))
+            .unwrap();
     };
     let hooks = Hooks {
         on_conn: &on_conn,
@@ -875,9 +1028,9 @@ fn migration_commit_error_reports_unknown_outcome_not_nothing_written() {
     };
 
     let err = go(path_text(&path), &mut admit, &hooks).unwrap_err();
-    assert_eq!(
-        commits.load(Ordering::SeqCst),
-        1,
+    assert_eq!(dump(&path), original, "the veto rolled back the migration");
+    assert!(
+        commits.load(Ordering::SeqCst) >= 1,
         "the migration COMMIT actually ran and failed"
     );
     assert!(err.starts_with("STORE:"), "{err}");

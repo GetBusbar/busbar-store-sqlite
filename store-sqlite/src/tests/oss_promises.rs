@@ -101,6 +101,9 @@ fn memory_spellings_are_in_process_and_non_durable_and_info_still_declares_dur_l
         "file::memory:",
         "file::memory:?mode=rwc",
         "file::memory:?cache=private",
+        "file:%3Amemory%3A",
+        "file:%3amemory:?mode=rw",
+        "file::mem%6Fry%3a?mode=rwc&cache=private#ignored",
         "file:busbar-oss-memory?mode=memory",
     ] {
         let settings = settings_for(spelling);
