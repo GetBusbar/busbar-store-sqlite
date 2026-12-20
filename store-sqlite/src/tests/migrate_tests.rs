@@ -891,6 +891,17 @@ fn a_foreign_meta_table_without_the_marker_columns_is_unknown() {
 }
 
 #[test]
+fn sqlite_prefix_without_an_underscore_is_a_user_table() {
+    let path = ScratchDb::new();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE sqliteData(x)")
+        .unwrap();
+    let refusal = go(path_text(&path), &mut admit, &quick()).unwrap_err();
+    assert!(refusal.starts_with("UNKNOWN:"), "{refusal}");
+}
+
+#[test]
 fn an_empty_catalog_sqlite_file_with_nonzero_application_id_is_refused() {
     let path = ScratchDb::new();
     {

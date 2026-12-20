@@ -595,7 +595,7 @@ impl Engine {
             .map_err(db)?;
         let present: i64 = tx
             .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+                "SELECT count(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'",
                 [],
                 |r| r.get(0),
             )

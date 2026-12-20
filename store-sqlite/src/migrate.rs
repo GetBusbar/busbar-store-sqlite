@@ -119,7 +119,7 @@ const ROLES: [(&str, u8); 3] = [
 
 /// Every table of the 1.5.5 schema, by name (the released v1.0.6 schema the structure check holds the file to).
 fn schema_tables(reference: &Connection) -> Result<Vec<String>, String> {
-    let sql = "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
+    let sql = "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name";
     reference
         .prepare(sql)
         .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
@@ -338,7 +338,7 @@ fn inspect_tx(c: &mut Connection) -> Result<Result<Arm, u64>, InspectError> {
 fn schema_names(c: &Connection) -> Result<Vec<(String, bool)>, InspectError> {
     let mut st = c
         .prepare(
-            "SELECT name,type='table' FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 257",
+            "SELECT name,type='table' FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 257",
         )
         .map_err(inspect_sql)?;
     let mut rows = st.query([]).map_err(inspect_sql)?;
