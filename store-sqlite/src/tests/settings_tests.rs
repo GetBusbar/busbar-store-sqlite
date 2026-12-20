@@ -306,6 +306,9 @@ fn check_refuses_the_db_path_spellings_open_refuses() {
         "file:/tmp/busbar-check.db?cache=shared",
         "file:",
         "file:?mode=rwc",
+        "missing.db/",
+        "missing.db/.",
+        "file:missing.db%2F?mode=rwc",
     ] {
         let bag = serde_json::json!({ "db_path": path }).to_string();
         let settings = settle(bag.as_bytes())
