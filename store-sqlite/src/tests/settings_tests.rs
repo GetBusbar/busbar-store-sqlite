@@ -187,6 +187,16 @@ fn the_schema_and_open_agree_on_every_bag() {
             true,
         ),
         (r#"{"busy_timeout_ms":-1,"input_budget_bytes":1}"#, true),
+        (r#"{"busy_timeout_ms":"5000"}"#, true),
+        (
+            r#"{"busy_timeout_ms":"5000","input_budget_bytes":4096}"#,
+            true,
+        ),
+        (r#"{"busy_timeout_ms":5000.5}"#, true),
+        (
+            r#"{"busy_timeout_ms":5000.5,"input_budget_bytes":4096}"#,
+            true,
+        ),
         (r#"{"busy_timeout_ms":25001,"input_budget_bytes":0}"#, false),
         (r#"{"busy_timeout_ms":25000,"input_budget_bytes":1}"#, false),
         (r#"{"busy_timeout_ms":0,"input_budget_bytes":1}"#, false),
@@ -264,9 +274,9 @@ fn input_budget_bytes_declares_the_unsigned_integer_token_that_settle_reads() {
         schema["properties"]["input_budget_bytes"]["x-busbar-integer-token"], "unsigned",
         "input_budget_bytes is read as an unsigned integer token"
     );
-    assert!(
-        schema["properties"]["busy_timeout_ms"]["x-busbar-integer-token"].is_string(),
-        "busy_timeout_ms keeps its integer-token annotation: a 5.0 or 5e3 the plain schema accepts is dropped at open"
+    assert_eq!(
+        schema["if"]["properties"]["busy_timeout_ms"]["x-busbar-integer-token"], "unsigned",
+        "the current-bag condition requires an unsigned integer token for busy_timeout_ms so -0, 5.0, 5e3, and legacy strings take the converted-bag path"
     );
     for bag in [
         &br#"{"input_budget_bytes":1e3}"#[..],
@@ -426,7 +436,14 @@ fn the_schema_minimum_for_a_current_bag_is_max_out() {
         schema["if"],
         serde_json::json!({
             "propertyNames": {"enum": ["db_path", "busy_timeout_ms", "input_budget_bytes"]},
-            "properties": {"busy_timeout_ms": {"minimum": 0, "maximum": MAX_BUSY_MS}}
+            "properties": {
+                "busy_timeout_ms": {
+                    "type": ["integer", "null"],
+                    "minimum": 0,
+                    "maximum": MAX_BUSY_MS,
+                    "x-busbar-integer-token": "unsigned"
+                }
+            }
         }),
         "the max_out minimum applies when settlement keeps every key unchanged"
     );
