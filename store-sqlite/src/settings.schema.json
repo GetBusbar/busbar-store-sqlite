@@ -16,13 +16,8 @@
       "description": "SQLite file or :memory:. Omitted or null uses the default. A string containing only whitespace is refused."
     },
     "busy_timeout_ms": {
-      "type": [
-        "integer",
-        "null"
-      ],
       "default": 5000,
-      "description": "Busy timeout in milliseconds. The store honors at most 25000: a larger value (1.5.x accepted up to 2^31) is clamped to 25000 on open, and a negative value is dropped on open. Omitted or null uses 5000.",
-      "x-busbar-integer-token": "signed"
+      "description": "Busy timeout in milliseconds. The store honors an unsigned integer token up to 25000: a larger whole number (1.5.x accepted up to 2^31) is clamped to 25000 on open, and any other non-null legacy value (negative, -0, fractional, or non-numeric) is dropped on open to use 5000. Omitted or null uses 5000."
     },
     "input_budget_bytes": {
       "type": "integer",
@@ -34,8 +29,13 @@
   "if": {
     "properties": {
       "busy_timeout_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
         "minimum": 0,
-        "maximum": 25000
+        "maximum": 25000,
+        "x-busbar-integer-token": "unsigned"
       }
     },
     "propertyNames": {
