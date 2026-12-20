@@ -317,6 +317,19 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
         return Ok(location);
     }
     let Location { path, create } = location;
+    if let Some(raw) = path.to_str() {
+        if raw.ends_with('/')
+            || raw.ends_with(std::path::MAIN_SEPARATOR)
+            || raw.ends_with("/.")
+            || raw == "."
+            || raw == ".."
+            || raw.ends_with("/..")
+        {
+            return Err(Error::Unsupported);
+        }
+    } else {
+        return Err(Error::Unsupported);
+    }
     let path = if path.exists() {
         let canonical = path
             .canonicalize()
@@ -341,5 +354,8 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
             .map_err(|e| Error::Unavailable(e.to_string()))?
             .join(path.file_name().ok_or(Error::Unsupported)?)
     };
+    if path.to_str().is_none() {
+        return Err(Error::Unsupported);
+    }
     Ok(Location { path, create })
 }
