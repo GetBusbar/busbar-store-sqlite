@@ -9,8 +9,8 @@
 
 use super::*;
 
-/// A URI path segment: the scratch path with the one reserved byte a temp directory may carry escaped.
-fn uri_path(path: &std::path::Path) -> String {
+/// A URI path segment: the scratch path with the reserved bytes a temp directory may carry escaped.
+pub(super) fn uri_path(path: &std::path::Path) -> String {
     path.to_str()
         .expect("a UTF-8 scratch path")
         .replace('%', "%25")

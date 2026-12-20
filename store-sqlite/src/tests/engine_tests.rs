@@ -1768,10 +1768,7 @@ fn long_range_prefix_keeps_a_precise_upper_bound() {
 fn file_uri_rw_never_creates_and_rwc_uses_the_decoded_path() {
     let fixture = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
     let path = fixture.with_file_name("new store.db");
-    let uri = format!(
-        "file:{}?mode=rw",
-        path.to_str().unwrap().replace(' ', "%20")
-    );
+    let uri = format!("file:{}?mode=rw", oss_promises::uri_path(&path));
     let mut settings = settle(br#"{"db_path":":memory:"}"#).unwrap().settings;
     settings.db_path = uri.clone();
     assert!(Engine::open(&settings, usize::MAX, &mut identities()).is_err());
@@ -1786,10 +1783,7 @@ fn file_uri_rw_never_creates_and_rwc_uses_the_decoded_path() {
     settings.db_path = path.to_str().unwrap().to_owned();
     assert!(Engine::open(&settings, usize::MAX, &mut identities()).is_ok());
     // A `#` fragment ends the URI (SQLite ignores it): the same file, and a mode before it still reads `rw`.
-    let fragment = format!(
-        "file:{}?mode=rw#prod",
-        path.to_str().unwrap().replace(' ', "%20")
-    );
+    let fragment = format!("file:{}?mode=rw#prod", oss_promises::uri_path(&path));
     let location = crate::schema::configured_path(std::path::Path::new(&fragment))
         .unwrap_or_else(|_| panic!("{fragment} names a location"));
     assert_eq!(location.path, path.canonicalize().unwrap());
