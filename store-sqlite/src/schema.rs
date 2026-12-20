@@ -303,7 +303,12 @@ pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
     }
     // `file:` with no name, or a path without a file name, names no file on any host (open could only refuse it).
     if path.as_os_str().is_empty()
-        || path.to_str().is_none_or(|s| s.contains('\0'))
+        // Path::file_name drops a final separator or "/.". Do not create a
+        // different file when the spelling requires a directory.
+        || path.to_str().is_none_or(|s| {
+            s.contains('\0') || s.ends_with(std::path::is_separator)
+                || s.strip_suffix('.').is_some_and(|p| p.ends_with(std::path::is_separator))
+        })
         || path.file_name().is_none()
     {
         return Err(Error::Unsupported);
