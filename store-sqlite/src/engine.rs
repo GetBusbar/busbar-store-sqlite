@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE ENGINE: the store's whole logic over one SQLite file, with no `Host` in it (the kind impl in `door.rs` hands
-//! it the request bytes and the candidate fingerprint; the clock is SQLite's own `unixepoch()`, sampled by the same
-//! statement that opens the snapshot). A store is a driver (IF §8.1): it runs M1 (STORE-TRANSACTIONS §2.5) and
-//! reports facts. It decodes no control record and knows no writer, epoch or closure; core fences, judges and retries.
-//!
-//! Every entry takes the one connection's mutex and runs in one SQLite transaction (DEFERRED for a read or scan,
-//! IMMEDIATE for a commit, which serializes writers and is M1 step 0). Slot rows (G1) live in `slots`, never in
-//! `records`, so a read or scan of `SLOT_NS` sees an ordinary empty namespace (N11). Generation records (G2) live in
-//! `GENERATION_NS` of `records`, written only here and never by a mutation. Candidate bindings or PUT rows that
-//! SQLite cannot represent may answer capacity only after acknowledged full rollback. Other errors are FAILED;
-//! in particular, a COMMIT error can be ambiguous and is never capacity or a persisted verdict.
+//! SQLite store engine: runs read, scan, commit, and clock over a single mutex-guarded connection.
+//! Reads/scans use `BEGIN DEFERRED`, commits use `BEGIN IMMEDIATE`; `slots` is isolated from `records`.
+//! Capacity refusals are returned only after explicit rollback; `COMMIT` errors are ambiguous and always `FAILED`.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -26,10 +18,8 @@ use rusqlite::{params, Connection};
 use crate::schema::{self, PHYSICAL_VERSION};
 use crate::settings::Settings;
 
-/// Maximum encoded reply, shared with the door's declared answer bound (`max_out`).
 pub(crate) const OUT_MAX: usize = 16 << 20;
 
-/// Whether a single `(key, value)` row fits in a one-row scan page with continuation space.
 pub(crate) fn scan_row_fits(key_len: usize, value_len: usize) -> bool {
     if key_len > OUT_MAX || value_len > OUT_MAX || u32::try_from(key_len).is_err() {
         return false;
@@ -40,7 +30,6 @@ pub(crate) fn scan_row_fits(key_len: usize, value_len: usize) -> bool {
     done + row + next <= OUT_MAX
 }
 
-/// A source of nonzero 16-byte identities (`h.random`).
 pub(crate) type Mint<'a> = &'a mut dyn FnMut() -> Result<[u8; 16], String>;
 
 const GET: &str = "SELECT value FROM records WHERE namespace=?1 AND key=?2";
@@ -53,10 +42,8 @@ const DELETE_LENGTH: &str = "DELETE FROM records WHERE namespace=?1 AND length(k
 const DELETE_RANGE_FROM: &str =
     "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4 AND key>=?3";
 const DELETE_RANGE_WITHIN: &str = "DELETE FROM records WHERE namespace=?1 AND substr(key,1,?2)=?3 AND length(key)=?4 AND key>=?3 AND key<?5";
-// Keys sharing a prefix form one contiguous run in BLOB (memcmp) order that starts at the prefix itself, and
-// `key>=prefix` also excludes every non-BLOB key, so the scan seeks to the run on the primary key and stops at its
-// first key outside the prefix. `namespace=+?1`, not `namespace=?1` (WASTE-STORES W14 r5): unary + keeps the bound
-// value out of planning, so a cached scan statement is never recompiled when its bindings are cleared.
+// Unary `+` on `namespace=+?1` keeps the bound value out of SQLite query planning so cached scan statements
+// are not recompiled when bindings are cleared; `key>=?2` seeks the BLOB prefix run and excludes non-BLOB keys.
 pub(crate) const SCAN_FROM: &str =
     "SELECT key,value FROM records WHERE namespace=+?1 AND key>=?2 ORDER BY key";
 pub(crate) const SCAN_AFTER: &str =
@@ -65,20 +52,15 @@ const OBSERVE: &str = "SELECT unixepoch() FROM meta WHERE key='dataset'";
 const SLOT_ROW: &str = "SELECT seq,fp,verdict,observed FROM slots WHERE writer=?1 AND slot=?2";
 const SLOT_RECORD: &str = "INSERT INTO slots VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(writer,slot) DO UPDATE SET seq=excluded.seq, fp=excluded.fp, verdict=excluded.verdict, observed=excluded.observed";
 const SLOTS_CLOSE: &str = "DELETE FROM slots WHERE writer=?1";
-// rusqlite's `Transaction` parses its BEGIN/COMMIT/ROLLBACK text on every use. `Tx` runs the very same statements
-// from the cache and keeps the same rules: begin on construction, roll back on drop while a transaction is still
-// open (including after a failed COMMIT), never nest (`&mut`).
+// `Tx` runs cached BEGIN/COMMIT/ROLLBACK statements instead of rusqlite's `Transaction`, which reparses each time.
 const DEFERRED: &str = "BEGIN DEFERRED";
 const IMMEDIATE: &str = "BEGIN IMMEDIATE";
 
-/// Every statement above, plus BEGIN DEFERRED/IMMEDIATE, COMMIT and ROLLBACK, stays cached at once: rusqlite's
-/// default of 16 would evict and re-parse.
+// Exceeds rusqlite's default cache size (16) so all static statements stay cached without eviction.
 const STATEMENTS: usize = 32;
 
-/// Stack storage for the common prefix successor; longer bounds use the connection's reused buffer.
 const BOUND: usize = 64;
 
-/// The one connection and the buffers its entries reuse, under the same mutex.
 pub(crate) struct Conn {
     sqlite: Connection,
     scratch: Scratch,
@@ -97,21 +79,15 @@ impl std::ops::DerefMut for Conn {
     }
 }
 
-/// Per-entry staging, reused by every entry and empty between entries ([`Reused`] empties it).
 #[derive(Default)]
 struct Scratch {
-    /// A scan page's ROW tails (key then value), back to back; wiped as it is released.
+    // Staged scan ROW tails (key || value); wiped on entry exit via `Reused`.
     page: SecureVec,
-    /// Each staged row: its key length and its tail's span in `page`.
     rows: Vec<(u32, usize, usize)>,
-    /// A commit's next generation per mutated namespace.
     advances: Vec<u64>,
-    /// A range delete's prefix successor when it exceeds the stack buffer.
     bound: Vec<u8>,
 }
 
-/// The scratch for one entry: emptied (the page wiped) when the entry ends, on every path, and retained for what
-/// the next entry may reuse. Capacity follows admitted request/page high-water marks.
 struct Reused<'s>(&'s mut Scratch);
 
 impl Drop for Reused<'_> {
@@ -133,9 +109,7 @@ impl Drop for Reused<'_> {
     }
 }
 
-/// A commit's record lookup, PUT and DELETE statements, each taken from the cache once per commit, on first use
-/// (rusqlite keys every statement it hands out by a fresh `Arc<str>`, and a cache round trip per condition, effect
-/// or generation is that much work again).
+// Lazily borrows each cached statement once per commit to avoid repeated rusqlite cache lookups.
 struct Statements<'c> {
     c: &'c Connection,
     get: Option<rusqlite::CachedStatement<'c>>,
@@ -225,8 +199,6 @@ impl std::ops::Deref for Tx<'_> {
     }
 }
 
-/// A SQLite error as FAILED: BUSY or LOCKED is contention (F_BUSY), anything else the backend being unavailable.
-/// SQLite's own text (it names a cause and at most a table or column, never a stored value) is the diagnostic.
 fn db(e: rusqlite::Error) -> Fail {
     crate::cold::db(e)
 }
@@ -243,8 +215,6 @@ fn corrupt() -> Fail {
     Fail::failed_because(failed::F_INTERNAL, "sqlite store state is inconsistent")
 }
 
-/// A catalogue or meta read that failed while a file is classified or initialised: preserves SQLite
-/// diagnostics for Busy/Unavailable, maps Corrupt to F_INTERNAL and Bounds to F_LIMIT.
 fn unread(e: schema::Error) -> Fail {
     match e {
         schema::Error::Busy(text) => Fail::failed_because(failed::F_BUSY, text),
@@ -258,7 +228,6 @@ fn unread(e: schema::Error) -> Fail {
     }
 }
 
-/// Whether the observation satisfies the guard; flags outside the two bounds are a malformed request.
 fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
     if guard.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
         return Err(Bad::Malformed.fail());
@@ -330,7 +299,6 @@ fn apply_range(
         .map_err(|e| CandidateError::Other(db(e)))
 }
 
-/// Look one record up and hand its stored bytes, borrowed from the row, to `f`.
 fn with_value<T>(
     statement: &mut rusqlite::Statement<'_>,
     ns: [u8; 16],
@@ -349,8 +317,6 @@ fn with_value<T>(
     f(Some(value))
 }
 
-/// The generation of `ns`: the nonzero record `commit` keeps for it, or 0 when it was never mutated (`get` is
-/// the record lookup).
 fn generation(get: &mut rusqlite::Statement<'_>, ns: [u8; 16]) -> Result<u64, Fail> {
     with_value(get, wire::GENERATION_NS, &ns, |v| {
         let Some(v) = v else {
@@ -371,7 +337,6 @@ fn put(statements: &mut Statements<'_>, ns: [u8; 16], key: &[u8], v: &[u8]) -> R
         .map_err(db)
 }
 
-/// The (writer, slot) row. A missing row is `None`.
 fn slot_row(c: &Connection, writer: [u8; 16], index: u32) -> Result<Option<SlotRow>, Fail> {
     let mut statement = c.prepare_cached(SLOT_ROW).map_err(db)?;
     let mut rows = statement
@@ -425,8 +390,6 @@ fn record(
         .map_err(db)
 }
 
-/// One FENCE or PREDICATE against the pre-mutation state (a condition on `GENERATION_NS` names the namespace whose
-/// generation record it reads: the plain lookup, since the record sits in that namespace).
 fn holds(statements: &mut Statements<'_>, cond: &Cond<'_>) -> Result<bool, CandidateError> {
     let statement = statements.get()?;
     bind_all(statement, &[&cond.namespace.as_slice(), &cond.key])?;
@@ -443,15 +406,10 @@ fn holds(statements: &mut Statements<'_>, cond: &Cond<'_>) -> Result<bool, Candi
     Ok(slot::holds(cond.tag, cond.expected, Some(value)))
 }
 
-/// Crash injection for the native conformance subject (M17, `Subject::interrupt_next_commit`): a test arms the NEXT
-/// commit on one dataset to be cut after a number of its native writes (the slot row, each mutation, each
-/// generation, COMMIT), as a killed process cuts it. A cut before COMMIT leaves the transaction uncommitted and the
-/// dropped `Tx` rolls it back, which is what SQLite makes of a killed process's open transaction; a cut after COMMIT
-/// loses only the answer. Outside `cfg(test)` nothing can arm one and every commit runs whole.
+// Test-only crash injection: aborts a dataset's next commit after N native writes (pre-COMMIT rolls back via Tx drop).
 pub(crate) struct Cut(Option<usize>);
 
 impl Cut {
-    /// The cut armed for this dataset's next commit; taking it disarms it.
     pub(crate) fn take(dataset: [u8; 16]) -> Self {
         #[cfg(test)]
         let armed = cut::take(dataset);
@@ -463,8 +421,6 @@ impl Cut {
         Self(armed)
     }
 
-    /// The commit is about to make its next native write (after COMMIT: to answer). FAILED when it is cut here,
-    /// every write the cut was armed with having been made.
     pub(crate) fn at(&mut self) -> Result<(), Fail> {
         match &mut self.0 {
             Some(0) => Err(Fail::failed_because(
@@ -480,14 +436,12 @@ impl Cut {
     }
 }
 
-/// The armed cuts, per dataset (tests only).
 #[cfg(test)]
 pub(crate) mod cut {
     use std::sync::{Mutex, PoisonError};
 
     static ARMED: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
 
-    /// Arms `dataset`'s next commit to be cut after `writes` of its native writes.
     pub(crate) fn arm(dataset: [u8; 16], writes: usize) {
         let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
         armed.retain(|(at, _)| *at != dataset);
@@ -501,12 +455,10 @@ pub(crate) mod cut {
     }
 }
 
-/// One opened dataset: its three facts and its connection.
 pub(crate) struct Engine {
     dataset: [u8; 16],
     atomic_domain: [u8; 16],
     authority: [u8; 16],
-    /// The most request bytes one entry accepts (`input_budget_bytes`; `usize::MAX` = host admission only).
     budget: usize,
     connection: Mutex<Conn>,
     pub(crate) memory: bool,
@@ -529,8 +481,7 @@ fn check_private_mode(path: &std::path::Path, must_exist: bool) -> Result<(), Fa
     Ok(())
 }
 
-/// Refuses an existing store file that is group- or world-accessible (REFUSED R_CONFIG). `opened` runs it before the
-/// 1.5.5 data step, so such a file is refused with nothing written; a missing file and `:memory:` pass.
+// Must run before migration so group/world-accessible existing files are refused before any write.
 pub(crate) fn check_existing_private(location: &schema::Location) -> Result<(), Fail> {
     #[cfg(unix)]
     if location.path != std::path::Path::new(":memory:") {
@@ -542,8 +493,6 @@ pub(crate) fn check_existing_private(location: &schema::Location) -> Result<(), 
 }
 
 impl Engine {
-    /// Opens (creating when empty) the native file the settings name and checks its durability posture. The 1.5.5
-    /// data step has already run (`migrate::run_location`); a file that is not this build's schema is refused, nothing written.
     #[cfg(test)]
     pub(crate) fn open(settings: &Settings, budget: usize, mint: Mint<'_>) -> Result<Self, Fail> {
         let location = settings.location()?;
@@ -685,8 +634,7 @@ impl Engine {
         })
     }
 
-    /// The `info` answer's record: the facts of this opened dataset (IF §8.1). The durability is DUR_LOCAL
-    /// whatever the path: `FB_EPHEMERAL` is a static fact and this store does not declare it.
+    // Durability is always DUR_LOCAL; this store never declares ephemeral capability.
     pub(crate) fn info_rec(&self) -> wire::InfoRec {
         wire::InfoRec {
             dataset: self.dataset,
@@ -697,7 +645,6 @@ impl Engine {
         }
     }
 
-    /// The connection, for the tests that look at the file the engine serves.
     #[cfg(test)]
     pub(crate) fn connection(&self) -> MutexGuard<'_, Conn> {
         self.guard().expect("the connection")
@@ -729,8 +676,7 @@ impl Engine {
         }
     }
 
-    /// SQLite's UTC. The first statement of a transaction establishes the snapshot and samples this clock together;
-    /// never sample an external clock and then queue for a native transaction.
+    // First statement of a transaction opens the snapshot and samples SQLite UTC atomically.
     fn now(c: &Connection) -> Result<u64, Fail> {
         let now: i64 = c
             .prepare_cached(OBSERVE)
@@ -744,7 +690,6 @@ impl Engine {
         })
     }
 
-    /// `clock`: the authoritative UTC for the dataset.
     pub(crate) fn clock_rec(&self, dataset: [u8; 16]) -> Result<wire::ClockRec, Fail> {
         self.bind(dataset)?;
         let c = self.guard()?;
@@ -757,7 +702,6 @@ impl Engine {
         })
     }
 
-    /// `read`: READ_DONE, then one VALUE per ADDRESS in order (none when the time guard fails).
     pub(crate) fn read_values(&self, read: &Read<'_>, out: &mut Values) -> Result<(), Fail> {
         self.bind(read.dataset)?;
         let mut c = self.guard()?;
@@ -784,9 +728,8 @@ impl Engine {
         Ok(())
     }
 
-    /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain.
     pub(crate) fn scan_rows(&self, scan: &Scan<'_>, out: &mut Rows) -> Result<(), Fail> {
-        // A flag no scan defines is a malformed request, judged before the dataset is bound.
+        // Reject unknown flags before binding dataset.
         if scan.unknown_flags {
             return Err(Bad::Malformed.fail());
         }
@@ -828,8 +771,7 @@ impl Engine {
         let mut cursor = stmt
             .query(params![scan.namespace.as_slice(), bound])
             .map_err(db)?;
-        // SCAN_DONE precedes the rows, so stage each key and value together as the ROW tail.
-        // Stage tails in the connection's reused secure page.
+        // Stage rows before emitting SCAN_DONE (which carries continuation state) into the reused secure page.
         let mut used = 0usize;
         let mut encoded = room(std::mem::size_of::<wire::ScanDone>());
         let mut more = false;
@@ -906,24 +848,19 @@ impl Engine {
         Ok(())
     }
 
-    /// `commit`: STORE-TRANSACTIONS §2.5 M1, one IMMEDIATE transaction. `fp` is the candidate's fingerprint (the
-    /// digest of the request bytes); the store's UTC is SQLite's own.
     pub(crate) fn commit_candidate(
         &self,
         c: &slot::Commit<'_>,
         fp: [u8; 32],
     ) -> Result<wire::Committed, Fail> {
-        // BEGIN IMMEDIATE locks the entire database. Only mutated namespaces need a
-        // per-namespace entry, to advance each generation once after the verdict checks.
+        // BEGIN IMMEDIATE locks the entire database; only mutated namespaces need generation advances.
         let mutated_namespaces = slot::try_prelude_order(
             c.mutations
                 .iter()
                 .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
         )
         .map_err(|_| limit())?;
-        // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
         self.bind(c.head.id.dataset)?;
-        // The native conformance subject's crash injection (tests only): see [`Cut`].
         let mut cut = Cut::take(self.dataset);
         let mut conn = self.guard()?;
         let Conn { sqlite, scratch } = &mut *conn;
@@ -941,8 +878,7 @@ impl Engine {
             authority: self.authority,
         };
         let writer = c.head.id.writer;
-        // Step 2: the slot record. IMMEDIATE already serializes writers, so the row read is the row written.
-        // Replay, STALE and OPID_CONFLICT each write nothing (the drop rolls the empty transaction back).
+        // Replay, STALE, and OPID_CONFLICT write nothing; dropping `tx` rolls back the empty transaction.
         if let CommitSlot::Slotted { slot: index, seq } = c.head.slot {
             let row = slot_row(&tx, writer, index)?;
             match slot::judge(row.as_ref(), seq, &fp) {
@@ -959,7 +895,7 @@ impl Engine {
                 }
             }
         }
-        // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
+        // Fence failures write nothing, not even the slot row.
         for fence in &c.head.fences {
             let held = match holds(&mut st, fence) {
                 Ok(held) => held,
@@ -976,7 +912,6 @@ impl Engine {
                 return Ok(answer(wire::COMMIT_FENCED));
             }
         }
-        // Step 4: the time guard, then the predicates, are the verdict. Every evaluated verdict is recorded.
         let mut verdict = if permits(&c.head.guard, now)? {
             None
         } else {
@@ -1006,7 +941,7 @@ impl Engine {
             CommitSlot::SelfFenced => 0,
         };
         if let Some(verdict) = verdict {
-            // A recorded no-effect verdict commits only its slot row; a self-fenced one writes nothing.
+            // Slotted no-effect verdicts persist only the slot row; self-fenced commits write nothing.
             if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
                 cut.at()?;
                 record(&tx, writer, index, seq, &fp, verdict, now)?;
@@ -1017,8 +952,6 @@ impl Engine {
             }
             return Ok(answer(verdict.code()));
         }
-        // Step 5: every namespace's next generation, checked before any effect.
-
         advances
             .try_reserve_exact(mutated_namespaces.len())
             .map_err(|_| limit())?;
@@ -1028,7 +961,6 @@ impl Engine {
                 .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
             advances.push(next);
         }
-        // Step 6: the slot record, then the effects, then the generations, all in this transaction.
         if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
             cut.at()?;
             record(&tx, writer, index, seq, &fp, Verdict::Applied, now)?;
@@ -1074,7 +1006,6 @@ impl From<Fail> for CandidateError {
     }
 }
 
-/// Binds every parameter of `statement` from the candidate; a binding SQLite refuses keeps its native identity.
 fn bind_all(
     statement: &mut rusqlite::Statement<'_>,
     values: &[&dyn rusqlite::ToSql],
@@ -1087,8 +1018,7 @@ fn bind_all(
     Ok(())
 }
 
-/// Called only before either COMMIT path. A failed explicit rollback stays failure even if Drop's
-/// best-effort cleanup later succeeds. A lost capacity output likewise does not deliver a decision.
+// Pre-COMMIT only: explicit rollback failure must remain an error even if Drop later rolls back.
 fn finish_candidate_error(
     tx: Tx<'_>,
     error: CandidateError,
@@ -1104,8 +1034,6 @@ fn finish_candidate_error(
     }
 }
 
-/// One mutation's effect against the transaction's own state (a `DeleteRange` selects its keys now; `bound` holds
-/// a long prefix's successor).
 fn apply(
     statements: &mut Statements<'_>,
     bound: &mut Vec<u8>,
@@ -1115,8 +1043,7 @@ fn apply(
         wire::MUTATION_PUT => {
             let statement = statements.put()?;
             bind_all(statement, &[&m.namespace.as_slice(), &m.key, &m.value])?;
-            // The admitted records schema has no triggers or computed columns: this statement binds
-            // the candidate namespace/key/value and builds precisely its replacement record.
+            // `records` has no triggers or computed columns, so TooBig here is strictly candidate row size.
             statement
                 .raw_execute()
                 .map(drop)
@@ -1130,7 +1057,7 @@ fn apply(
                 .map(drop)
                 .map_err(|e| CandidateError::Other(db(e)))
         }
-        // G1: the store's per-writer delete of every slot row. The decode guarantees a 16-byte writer prefix (G2).
+        // Per-writer slot cleanup; decode guarantees a 16-byte writer prefix.
         wire::MUTATION_DELETE_RANGE if m.namespace == wire::SLOT_NS => {
             let writer = <[u8; 16]>::try_from(m.key).map_err(|_| corrupt())?;
             cached(statements.c, &mut statements.slots_close, SLOTS_CLOSE)?
@@ -1145,7 +1072,6 @@ fn apply(
                 Err(_) => Ok(()),
             }
         }
-        // The decode admits only the three mutation tags.
         _ => Err(corrupt().into()),
     }
 }

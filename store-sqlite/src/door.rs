@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the SQLite store on the typed store trait (`busbar_plugin_sdk::typed::store::Store`, IF §8.1). Every
-//! method hands the decoded request (and, for `commit`, the candidate's fingerprint) to the [`Engine`] and returns what
-//! it wrote. The store never NEEDs and blocks inside its polls by design (fsync, file locks, `busy_timeout` sleeps), so
-//! it declares `BLOCKING_FILE` and core runs every entry of it on its store lane.
-//!
-//! Round 31: `open` is this store's migration. It settles the settings bag, then `opened` runs the 1.5.5 data step
-//! (`migrate::run_location`: one marker read when the file is current, nothing written then), asks the recoverable gate
-//! (`migrate_admit`) before the first data, DDL or marker write, and only then opens the native file.
+//! Typed `Store` plugin implementation backed by [`Engine`].
+//! Declares `BLOCKING_FILE` so core schedules blocking SQLite I/O (fsync, locks, `busy_timeout`) on the store lane.
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{level, HostExt};
@@ -24,31 +18,23 @@ use crate::migrate::{self, Env, Hooks};
 use crate::schema::Location;
 use crate::settings::{self, Settings};
 
-/// The settings schema accepts every 1.5.x timeout value core validates before `open`; `open` clamps or
-/// removes the ones outside the current range and returns the canonical bag through CONFIG.
+// Accepts legacy 1.5.x timeout ranges so `open` can clamp/strip them and return the canonical config.
 pub(crate) const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
 const OUT_MAX: u64 = crate::engine::OUT_MAX as u64;
 
-/// `read`, `scan`, `commit` and `clock` declare 60 s and `open` (its conversion included) 3,600 s (IF §10.6): lock
-/// contention up to `busy_timeout_ms` plus an fsync never reaches the watchdog.
+// Ceilings leave headroom for `busy_timeout_ms` + fsync (60 s per op, 3600 s for open/migration).
 const METHOD_CEILING_US: u64 = 60_000_000;
 const OPEN_CEILING_US: u64 = 3_600_000_000;
-/// The ceiling slot of the first poll of `open` (the SDK's `CEIL_OPEN`).
 const CEIL_OPEN: u64 = 1 << 57;
 
-/// One instance: one native SQLite file.
+/// SQLite-backed store plugin instance.
 pub struct SqliteStore {
-    /// The settled settings and input budget, until `opened` has opened the file.
     pending: Option<(Settings, usize)>,
-    /// The opened file.
     engine: Option<Engine>,
-    /// The canonical bag `open` converted an older one to; `settled` states it back to core.
     canonical: Option<Vec<u8>>,
 }
 
-/// The refusal or failure a data-step or open error text stands for (the text's leading word names the class).
 pub(crate) fn fail_of(text: String) -> Fail {
     let word = text.split([':', ' ']).next().unwrap_or_default();
     match word {
@@ -60,9 +46,7 @@ pub(crate) fn fail_of(text: String) -> Fail {
     }
 }
 
-/// What `opened` runs on the settled location: the owner-only mode check on an existing file, the 1.5.5 data step,
-/// then the native open. The mode check comes first, so a group- or world-accessible 1.5.5 file is refused before the
-/// data step writes anything.
+// Mode check must precede migration so a group/world-accessible 1.5.5 file is refused before any write.
 pub(crate) fn open_store(
     settings: &Settings,
     budget: usize,
@@ -152,21 +136,14 @@ impl Plugin for SqliteStore {
     }
 
     fn check(_cx: Ctx<'static>, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        // No endpoint: the store dials nothing (TRANSPORT-SECURITY-POLICY §5: a local file).
-        // A db_path spelling open refuses (`mode=ro`, a VFS or locking override) is refused here too, with no I/O:
-        // resolving the location is open's.
-        // k1: the same floor `open` runs, so `--validate` refuses the budget `open` refuses.
+        // Local file only: no endpoints declared; validate db_path spelling and budget floor without filesystem I/O.
         let settled = settings::settle(config)?;
         settings::budget_floor(settled.budget)?;
         settled.settings.check_location()
     }
 
     fn describe(d: &mut Describe<'_>) {
-        // `ATOMIC_COMMIT` (M17): `Engine::commit_candidate` is one BEGIN IMMEDIATE transaction under the connection's
-        // mutex; the slot judgement, every fence, the guard and every predicate are read before the first write, and
-        // the slot row, the mutations and the generations commit together or roll back (a dropped or failed
-        // transaction rolls back). `max_out` is also the per-instance commit bound core sizes a commit by (12b;
-        // 16 MiB, above the 256 KiB floor).
+        // `Engine::commit_candidate` runs all checks and writes in one `BEGIN IMMEDIATE` transaction.
         d.max_out(OUT_MAX)
             .ref_path("/db_path")
             .ceiling_us(M_READ, METHOD_CEILING_US)
@@ -181,8 +158,6 @@ impl Store for SqliteStore {
     const ATOMIC_COMMIT: bool = true;
     const BLOCKING_FILE: bool = true;
 
-    /// `input_budget_bytes` bounds the work an entry does: an over-budget request is refused before it is decoded,
-    /// and a candidate before the host hashes it.
     fn admit(&self, size: usize) -> Result<(), Fail> {
         self.engine()?.admit(size)
     }
@@ -212,8 +187,7 @@ impl Store for SqliteStore {
 
     async fn commit(&self, _cx: Ctx<'static>, c: CommitReq) -> Result<Committed, Fail> {
         let engine = self.engine()?;
-        // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is the
-        // same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
+        // Fingerprint hashes raw request bytes so identical retries match their recorded slot verdict.
         let fp = c.fingerprint()?;
         c.with(|commit| engine.commit_candidate(commit, fp))
     }

@@ -1,24 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE R0 ROWS (MIGRATE-ON-BOOT §4, §A4): how this store's data step hands core its 1.5.5 logical rows through
-//! `IMPORT_NS`, byte for byte the IF §8.1 `CellRec` core's R0 step reads with the ordinary `scan`.
-//!
-//! A row is written with this store's own driver, inside its own transaction: key = the table tag (one byte)
-//! followed by the row's primary-key cells; value = the row's cells in the table's fixed column order. A legacy
-//! row (`R0_ROW`) carries no meaning of its own: key = the tag, the TEXT table id (the 1.5.5 table's own name), then
-//! the row's primary-key cells; value = the TEXT table id, then every cell of the row in the table's column order,
-//! as stored. Core's migrate gives it meaning. A cell is
-//! one record: the record head (`tag` u16 = `store::tag::CELL`, `_r` u16 = 0, `len` u32), the cell head (`kind`
-//! u32, `_r` u32 = 0), the tail, then zero padding to the next multiple of 8. INT: the tail is an `i64` LE; REAL:
-//! the `f64` bits LE; TEXT and BLOB: the bytes; NULL: none. Values are what the 1.5.5 table holds, cell for
-//! cell; the store converts, clamps and groups nothing.
+//! R0 cell encoding for handing 1.5.5 logical rows to core via `IMPORT_NS`.
+//! Each cell is a length-prefixed, 8-byte-padded record (`CELL_RECORD`, kind, little-endian payload).
 
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::store as wire;
 
-/// The R0 table tags (IF §8.1 `R0_*`; SUMMARY's columns are in `migrate.rs`). This store writes no row under the
-/// tags whose column order named plane meaning (1 key, 5 usage, 6 metering): those tables are legacy rows.
 pub(crate) mod table {
     use super::wire;
     pub(crate) const SUMMARY: u8 = wire::R0_SUMMARY;
@@ -26,27 +14,21 @@ pub(crate) mod table {
     pub(crate) const REVISION: u8 = wire::R0_REVISION;
     pub(crate) const DENY: u8 = wire::R0_DENY;
     pub(crate) const AUDIT: u8 = wire::R0_AUDIT;
-    /// A legacy row: the table id, then the row's cells (E01 `R0_ROW`).
     pub(crate) const ROW: u8 = wire::R0_ROW;
-    /// The head of one legacy table: its role, its key-cell count and its column names (E01 `R0_HEAD`).
     pub(crate) const HEAD: u8 = wire::R0_HEAD;
-    /// The last tag.
     pub(crate) const LAST: u8 = ROW;
 }
 
-/// One cell, borrowed from the bytes it was read from.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Cell<'a> {
     Null,
     Int(i64),
-    /// A real, by its IEEE-754 bits.
     Real(u64),
-    /// UTF-8 text (checked on read).
     Text(&'a str),
     Blob(&'a [u8]),
 }
 
-/// A row's cells may hold a credential: never printed.
+// Cells may hold credentials; redact non-integer values.
 impl std::fmt::Debug for Cell<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -59,7 +41,6 @@ impl std::fmt::Debug for Cell<'_> {
     }
 }
 
-/// Bytes that are not a run of well-formed cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Malformed;
 
@@ -116,35 +97,26 @@ fn encode_into<S: CellSink>(cells: &[Cell<'_>], out: &mut S) {
     }
 }
 
-/// Append `cells` to `out`, each as one record.
 pub(crate) fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
     encode_into(cells, out);
 }
 
-/// Append `cells` to `out`, wiping staged secret bytes when cleared or dropped.
 pub(crate) fn encode_secure(cells: &[Cell<'_>], out: &mut SecureVec) {
     encode_into(cells, out);
 }
 
-/// An R0 key: the table `tag`, then the primary-key cells.
 pub(crate) fn key(tag: u8, primary: &[Cell<'_>]) -> Vec<u8> {
     let mut out = vec![tag];
     encode(primary, &mut out);
     out
 }
 
-/// An R0 value: the row's cells in its table's order.
 pub(crate) fn value(cells: &[Cell<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
     encode(cells, &mut out);
     out
 }
 
-/// Visit every cell of `bytes`, which must be a whole run of well-formed cells.
-///
-/// # Errors
-/// [`Malformed`]: a head that is not a cell's, a reserved word that is not zero, a length that does not fit,
-/// non-zero padding, a non-UTF-8 text, or trailing bytes.
 pub(crate) fn visit<'a>(
     mut bytes: &'a [u8],
     mut accept: impl FnMut(Cell<'a>),
@@ -189,7 +161,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Cell<'_>>, Malformed> {
     Ok(cells)
 }
 
-/// `N` bytes of `bytes` at `at`.
 fn word<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], Malformed> {
     bytes
         .get(at..at + N)
@@ -197,7 +168,6 @@ fn word<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], Malformed> {
         .ok_or(Malformed)
 }
 
-/// The table tag of an R0 key (`None` for an empty key).
 pub(crate) fn tag_of(key: &[u8]) -> Option<u8> {
     key.first().copied()
 }
