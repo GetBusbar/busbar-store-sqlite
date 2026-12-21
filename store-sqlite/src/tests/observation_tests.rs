@@ -47,8 +47,6 @@ fn observation_pins_the_deferred_wal_snapshot() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// TIME_NOT_BEFORE is an inclusive lower bound and TIME_BEFORE an exclusive upper bound (the store kind's
-/// `TimeGuard`), pinned at the boundary second with a fixed observation.
 #[test]
 fn the_time_guard_bounds_are_inclusive_below_and_exclusive_above() {
     use busbar_plugin_sdk::store as wire;

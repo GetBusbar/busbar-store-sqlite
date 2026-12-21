@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! PROM-8b7f66b375f8c993: durable governance state (keys, budgets, usage) in a single local SQLite file. The store is
-//! neutral: core names each kind of record by its own namespace, so the three kinds below are three namespaces. Each
-//! is written through one engine on a file, the engine is dropped (the process ends), and the same file is reopened.
+//! Restart durability tests across multiple namespaces backed by a single local SQLite file.
 
 use super::*;
 
@@ -52,7 +50,6 @@ fn promise_sqlite_durable_keys_budgets_and_usage_all_three_survive_a_restart_on_
         assert_all_three(&e, 7);
         assert_eq!(e.info_rec().durability, wire::DUR_LOCAL);
     }
-    // The process ended; a new engine opens the same file (its own mint would answer other identities).
     let mut other = || Ok([0xAA; 16]);
     let e = Engine::open(&settings, usize::MAX, &mut other).expect("reopens");
     assert_all_three(&e, 7);
@@ -107,7 +104,7 @@ fn promise_sqlite_durable_keys_budgets_and_usage_the_state_lives_in_a_single_loc
         );
         assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
     }
-    // Everything the store keeps is in native.db (and SQLite's own -wal/-shm/-journal companions of that one file).
+    // State lives in native.db plus SQLite's own -wal/-shm/-journal sidecars.
     let mut names = vec![];
     for entry in std::fs::read_dir(&scratch.0).expect("the scratch directory") {
         names.push(
@@ -123,7 +120,6 @@ fn promise_sqlite_durable_keys_budgets_and_usage_the_state_lives_in_a_single_loc
         names.iter().all(|n| n.starts_with("native.db")),
         "state is kept in one database file and nowhere else: {names:?}"
     );
-    // The same file, reopened, still holds all three kinds.
     let e = Engine::open(&settings, usize::MAX, &mut identities()).expect("reopens");
     assert_all_three(&e, 7);
 }

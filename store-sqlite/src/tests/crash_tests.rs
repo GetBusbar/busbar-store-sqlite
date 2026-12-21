@@ -1,20 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! M17's crash case (an interrupted commit is all-or-nothing) over the engine itself, with no host: the engine's own
-//! cut is armed for the next commit on a file of its own, and the file is reopened afterwards, as a restarted process
-//! would open it. `FB_ATOMIC_COMMIT` is stated only because this case is green.
-//!
-//! A cut stops `Engine::commit` inside its one BEGIN IMMEDIATE transaction after that many of its native writes
-//! (the slot row, each mutation, each generation, then COMMIT itself), and the transaction is left uncommitted, as a
-//! killed process leaves it: SQLite keeps none of it. A cut after COMMIT loses only the answer.
+//! Crash-injection atomicity test: cuts a commit after each native write and verifies reopen sees all keys or none.
 
 use super::*;
 
-/// A dataset no other test commits on: the armed cuts are keyed by dataset and shared by every test thread.
+// Dedicated dataset so global per-dataset cut state cannot collide with parallel tests.
 const CRASH_DATASET: [u8; 16] = [0x7C; 16];
 
-/// The keys the case's one commit writes, in one namespace.
 const KEYS: [&[u8]; 4] = [b"c/0", b"c/1", b"c/2", b"marker"];
 
 fn value_of(e: &Engine, key: &[u8]) -> Option<Vec<u8>> {
@@ -47,9 +40,6 @@ fn mint() -> impl FnMut() -> Result<[u8; 16], String> {
     move || ids.next().ok_or("no identity".to_owned())
 }
 
-/// The commit's native writes are the slot row, each put, the namespace's generation and COMMIT. Every cut from 0
-/// to all of them is tried (the last loses only the answer), then the commit that runs whole: one more than the
-/// cut points. After each, the reopened file holds every key or none.
 #[test]
 fn a_commit_cut_after_any_native_write_leaves_all_of_it_or_none() {
     let scratch = Scratch::new("crash");

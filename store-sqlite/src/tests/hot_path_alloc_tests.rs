@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The request path's own heap calls (ADDENDUM 3: no per-call buffer, no per-statement re-preparation), counted
-//! by the SDK allocation watch on this thread only. Typed reply sinks are funded before counting; the
-//! scan sink and each op are warmed before counting, so SQLite's statement cache and
-//! the engine's reused buffers are warm.
-//!
-//! What remains is rusqlite's: every `prepare_cached` keys the statement it hands out by a fresh `Arc<str>`, so an
-//! op makes exactly one heap call per statement it takes from the cache. SQLite's own memory is C `malloc`, not
-//! counted here. The commit counts subtract the SDK's candidate decode (`try_decode_commit`, `try_prelude_order`),
-//! measured on the same bytes.
+//! Thread-local heap allocation tests for request-path buffer and statement-cache reuse.
+//! Pre-warms sinks and statement caches; rusqlite still allocates one `Arc<str>` per `prepare_cached` lookup.
 
 use super::*;
 use busbar_plugin_sdk::ffi::test_watch::Watch;
@@ -19,10 +12,8 @@ use busbar_plugin_sdk::typed::store::{Read, Rows, Scan, Values};
 #[global_allocator]
 static WATCH: Watch = Watch::new();
 
-/// Room for every answer below.
 const ROOM: usize = 1 << 16;
 
-/// Heap calls `f` makes on this thread.
 fn heap_calls(f: impl FnOnce()) -> usize {
     WATCH.armed_here(b"", f).allocs
 }
@@ -95,7 +86,7 @@ fn scan_calls(e: &Engine, req: &[u8]) -> usize {
     heap_calls(|| e.scan_rows(&scan, &mut out).expect("scan"))
 }
 
-/// Decode before counting; subtract only the SDK namespace-order allocation the engine owns.
+// Subtract the SDK's `try_prelude_order` allocation to isolate engine-owned heap calls.
 fn commit_calls(e: &Engine, c: &Candidate) -> usize {
     let bytes = encode(c);
     let fp = fp_of(&bytes);
@@ -154,7 +145,6 @@ fn a_scan_makes_one_heap_call_per_statement_whatever_its_row_count() {
 #[test]
 fn a_commit_prepares_each_statement_once_and_stages_no_generations_on_the_heap() {
     let e = engine();
-    // Warm: every statement compiled, the reused buffers grown.
     assert_eq!(code(&e, &fenced_puts(1, 8)), wire::COMMIT_APPLIED);
     let one = commit_calls(&e, &fenced_puts(2, 1));
     let many = commit_calls(&e, &fenced_puts(3, 8));
@@ -188,7 +178,6 @@ fn a_commit_reuses_its_range_delete_statement() {
 fn a_long_range_prefix_bound_is_no_fresh_buffer() {
     let e = engine();
     let range = |seq, len| candidate(1, seq, vec![Mutation::Range(NS, vec![b'p'; len], 175)]);
-    // Warm, past the stack successor buffer.
     assert_eq!(code(&e, &range(1, 140)), wire::COMMIT_APPLIED);
     let calls = commit_calls(&e, &range(2, 70));
     println!("long-prefix range commit heap calls beyond the SDK decode: {calls}");

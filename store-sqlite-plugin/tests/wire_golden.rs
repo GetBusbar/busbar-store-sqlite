@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The store's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open, info, then reads, scans, commits and clocks: values, pages, every commit verdict and
-//! every refusal) was recorded from the image before its port to the typed interface, and the image must answer
-//! exactly it. A changed byte fails here with the transcript.
+//! Byte-for-byte wire golden test against `wire_golden.txt` covering describe, check, open, info, read, scan,
+//! commit, clock, and refusal paths.
 
 mod golden;
 
@@ -333,8 +331,7 @@ fn the_wire_is_the_recorded_golden() {
     );
 }
 
-/// SQLite answers with its own clock (`unixepoch()`), which no host can fix, so the `observed_at` of every READ_DONE,
-/// COMMITTED and CLOCK answer is zeroed before the transcript is compared. Every other byte is compared as answered.
+// SQLite uses its own `unixepoch()` clock, so zero `observed_at` in READ_DONE, COMMITTED, and CLOCK replies.
 fn redact(transcript: &str) -> String {
     let mut out = String::new();
     for line in transcript.lines() {

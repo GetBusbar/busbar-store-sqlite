@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! GAP-021-09 (STORE-OSS-TESTS): the README's `db_path` promises, each pinned by a test. A new file is created
-//! owner-only (`0600`), as a plain path or through a `file:` URI; `:memory:` and its URI spellings are in-process and
-//! non-durable while the info answer still declares `DUR_LOCAL`; an absent or `null` `db_path` opens
-//! `busbar-governance.db` relative to the working directory; and the `file:` URI spellings the README accepts are
-//! accepted by both `check` and `open`.
+//! Tests covering `db_path` permissions, `:memory:` durability semantics, default path resolution, and `file:` URIs.
 
 use super::*;
 
-/// A URI path segment: the scratch path with the reserved bytes a temp directory may carry escaped.
 pub(super) fn uri_path(path: &std::path::Path) -> String {
     path.to_str()
         .expect("a UTF-8 scratch path")
@@ -60,7 +55,6 @@ fn a_new_store_file_is_created_0600_as_a_plain_path_and_through_a_file_uri() {
         );
         assert_eq!(mode_of(&file), 0o600, "{spelling}");
     }
-    // The 0600 file is the one SQLite opened: a reopen reads the same store.
     let reopened = Engine::open(&plain, usize::MAX, &mut identities()).expect("reopens");
     assert!(!reopened.memory);
 }
@@ -87,7 +81,6 @@ fn a_preexisting_group_or_world_accessible_store_file_is_refused() {
             .unwrap_or_else(|| panic!("mode=rw on {mode:o} must be refused"));
         assert_eq!(rw_fail.code(), refused::R_CONFIG, "mode=rw {mode:o}");
     }
-    // Tightening the file to owner-only 0600 allows open to initialize and serve it.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let engine = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
         .expect("0600 pre-existing file opens");
@@ -113,10 +106,8 @@ fn memory_spellings_are_in_process_and_non_durable_and_info_still_declares_dur_l
         let c = candidate(1, 1, vec![put(b"op-receipt", b"redeemed")]);
         assert_eq!(code(&first, &c), wire::COMMIT_APPLIED, "{spelling}");
         assert_eq!(get(&first, b"op-receipt"), Some(b"redeemed".to_vec()));
-        // README: the info response still declares the static DUR_LOCAL; it does not report memory as ephemeral.
         assert_eq!(first.info_rec().durability, wire::DUR_LOCAL, "{spelling}");
         drop(first);
-        // The process ended: everything, the op_id receipt included, is gone.
         let second = Engine::open(&settings, usize::MAX, &mut identities())
             .unwrap_or_else(|e| panic!("{spelling}: {e:?}"));
         assert!(second.memory);
@@ -135,7 +126,6 @@ fn memory_spellings_are_in_process_and_non_durable_and_info_still_declares_dur_l
         !std::path::Path::new("busbar-oss-memory").exists(),
         "mode=memory names no file on disk"
     );
-    // The WARN the README promises is the door's, on every memory open.
     let door = include_str!("../door.rs");
     assert!(door.contains("if engine.memory {"));
     assert!(
@@ -167,7 +157,6 @@ fn an_absent_or_null_db_path_opens_busbar_governance_db_in_the_working_directory
         assert_eq!(location.path, cwd.join("busbar-governance.db"));
         assert!(location.create, "the default is created when missing");
     }
-    // The default is kept out of the canonical bag: an absent db_path is not rewritten into one.
     assert_eq!(settle(b"{}").unwrap().canonical, None);
 }
 
@@ -203,7 +192,6 @@ fn the_file_uri_spellings_the_readme_accepts_pass_check_and_open() {
         );
         assert_eq!(location.create, create, "{spelling}");
     }
-    // mode=memory is accepted too, and names no file.
     for spelling in [
         format!("file:{path}?mode=memory"),
         format!("file:{path}?mode=memory&cache=private"),
@@ -221,7 +209,6 @@ fn the_file_uri_spellings_the_readme_accepts_pass_check_and_open() {
         );
     }
     assert!(!file.exists(), "resolving a location writes nothing");
-    // And an accepted URI opens end to end (rwc creates, rw then reopens it).
     drop(
         Engine::open(
             &settings_for(&format!("file:{path}?mode=rwc&cache=private")),

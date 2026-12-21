@@ -1,5 +1,4 @@
-//! Dependency policy (Aikido 66266449): no lockfile of this repository may resolve
-//! `pin-project-lite` below 0.2.19.
+//! Ensures no repository lockfile resolves `pin-project-lite` below 0.2.19.
 
 fn parse(version: &str) -> (u64, u64, u64) {
     let mut it = version

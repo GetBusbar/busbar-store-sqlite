@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! MIGRATE-ON-BOOT §A9 item 6 (P1), store-sqlite: the 1.5.5 data step (the settings bag rule is in `settings_tests.rs`).
-//! Every 1.5.5 file here is a copy of a store the pinned v1.0.6 plugin wrote through its own write
-//! path (`tests/fixtures/v6-release-1.0.6.db`, and the recorded 1.5.5 capture
-//! `tests/fixtures/1.5.5/governance.db`, MANIFEST.tsv); a test edits a copy only to plant the
-//! state it names.
+//! Tests for in-place 1.5.5 SQLite migration using copies of checked-in 1.5.5 fixtures.
 
 use crate::cells::{self, table, Cell};
 use crate::migrate::{run, Arm, Env, Hooks, STEPS};
@@ -17,9 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// The v1.0.6 store with one recoverable SigV4 credential.
 pub(crate) const RECOVERABLE: &str = "v6-release-1.0.6.db";
-/// The recorded 1.5.5 capture: keys and usage, no credentials.
 const NO_CREDENTIALS: &str = "1.5.5/governance.db";
 const V155_TABLES: [&str; 8] = [
     "store_meta",
@@ -32,7 +26,7 @@ const V155_TABLES: [&str; 8] = [
     "audit_log",
 ];
 
-/// Own the whole directory so SQLite sidecars and sibling files go away with the database.
+// Owns a temp directory so SQLite sidecars (-wal/-shm/-journal) are removed on drop.
 pub(crate) struct ScratchDb(PathBuf);
 
 impl ScratchDb {
@@ -92,13 +86,9 @@ pub(crate) fn quick() -> Hooks<'static> {
     }
 }
 
-/// The SUMMARY row: 2 versions, 3 counters for each tag 1..=LAST, `headless_cells`, `ignored` and the digest.
 const SUMMARY_CELLS: usize = 2 + 3 * table::LAST as usize + 3;
-/// The tags SUMMARY counts, 0 through LAST.
 const TAGS: usize = table::LAST as usize + 1;
 
-/// `run` with the host services a test has: identities that count up, and a deterministic stand-in for the host's
-/// SHA-256 chain.
 pub(crate) fn go(
     path: &str,
     gate: &mut dyn FnMut(u64) -> Result<(), String>,
@@ -136,8 +126,7 @@ pub(crate) fn path_text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-/// Every object, journal mode, `user_version`, and every row of every table but `meta` (its dataset ids are
-/// random per migration), each table's rows sorted.
+// Dumps schema, journal mode, user_version, and sorted rows excluding `meta` (random dataset IDs).
 fn dump(path: &Path) -> Vec<String> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut out = vec![format!(
@@ -179,7 +168,6 @@ fn dump(path: &Path) -> Vec<String> {
     out
 }
 
-/// The rows of one table, sorted.
 fn rows_of(c: &Connection, table: &str) -> Vec<String> {
     let mut st = c.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
     let n = st.column_count();
@@ -197,7 +185,6 @@ fn rows_of(c: &Connection, table: &str) -> Vec<String> {
     rows
 }
 
-/// The IMPORT rows, in key order.
 pub(crate) fn import(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut st = c
@@ -218,7 +205,6 @@ fn int(cell: &Cell<'_>) -> i64 {
     }
 }
 
-/// The SUMMARY row: per tag 1..=LAST `(source_rows, emitted)`, and the two physical versions.
 fn summary(rows: &[(Vec<u8>, Vec<u8>)]) -> ([(i64, i64); TAGS], i64, i64) {
     let (_, value) = rows
         .iter()
@@ -243,8 +229,6 @@ fn count(c: &Connection, table: &str) -> i64 {
     .unwrap()
 }
 
-/// What busbar 1.5.5's own open runs (store-sqlite v1.0.6 `lib.rs:385-475`): one IMMEDIATE
-/// transaction, its schema `IF NOT EXISTS`, then the revision seed.
 fn open_as_155(path: &Path) -> rusqlite::Result<()> {
     let old = Connection::open(path)?;
     old.execute_batch("BEGIN IMMEDIATE")?;
@@ -263,12 +247,8 @@ fn open_as_155(path: &Path) -> rusqlite::Result<()> {
     ran
 }
 
-// --- The data step reads no number of its own ---
-
 #[test]
 fn the_migrate_module_reads_no_number_of_its_own() {
-    // §A5 "one reading of numbers": the bag arrives as the SDK's typed reading; migrate.rs never
-    // parses a number or a JSON document itself.
     let source = include_str!("../migrate.rs");
     for banned in [
         "as_str().parse",
@@ -280,8 +260,6 @@ fn the_migrate_module_reads_no_number_of_its_own() {
         assert!(!source.contains(banned), "migrate.rs contains `{banned}`");
     }
 }
-
-// --- The data step ---
 
 #[test]
 fn memory_absent_and_empty_files_take_no_data_step() {
@@ -296,9 +274,6 @@ fn memory_absent_and_empty_files_take_no_data_step() {
     assert_eq!(std::fs::read(&absent).unwrap(), b"");
 }
 
-/// Reds (19), (22), (34): every 1.5.5 row is in IMPORT as its R0 row, the 1.5.5 tables are kept
-/// as `busbar155_*` (the rollback source), the stub fails 1.5.5's own open, and SUMMARY counts
-/// what the store held.
 #[test]
 fn a_155_store_migrates_in_one_transaction_into_import_rows() {
     let path = scratch(RECOVERABLE);
@@ -307,8 +282,6 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
         .iter()
         .map(|t| ((*t).to_owned(), rows_of(&original, t)))
         .collect();
-    // Per tag, the 1.5.5 rows it counts: the core-kind tables one each, the legacy rows every other table but the
-    // store's bookkeeping (`store_meta`).
     let counts: Vec<(u8, i64)> = [
         (table::CREDENTIAL, &["credentials"][..]),
         (table::REVISION, &["store_revision"]),
@@ -373,7 +346,6 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
             "one IMPORT row per 1.5.5 row of table {tag}"
         );
     }
-    // Every `keys` row is a legacy row keyed by its table id and its primary key.
     let source = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut st = source
         .prepare("SELECT id FROM busbar155_keys ORDER BY id")
@@ -397,17 +369,14 @@ fn a_155_store_migrates_in_one_transaction_into_import_rows() {
     drop(st);
     drop(source);
 
-    // (22) busbar 1.5.5 opening the migrated file fails at the stub and changes nothing.
     let migrated = dump(&path);
     assert!(open_as_155(&path).is_err());
     assert_eq!(dump(&path), migrated);
-    // A second boot takes the current path.
     let mut never = |_: u64| -> Result<(), String> { panic!("a current store asks no gate") };
     assert_eq!(go(path_text(&path), &mut never, &quick()), Ok(Arm::Current));
     assert_eq!(dump(&path), migrated);
 }
 
-/// Red (rg2): keys and usage but no credential row: migrated, the gate never called.
 #[test]
 fn a_store_without_recoverable_rows_never_asks_the_gate() {
     let path = scratch(NO_CREDENTIALS);
@@ -419,7 +388,6 @@ fn a_store_without_recoverable_rows_never_asks_the_gate() {
     let rows = import(&path);
     let (tags, _, _) = summary(&rows);
     assert_eq!(tags[usize::from(table::CREDENTIAL)], (0, 0));
-    // Legacy rows: one per 1.5.5 row of every legacy table, nothing grouped.
     let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let held: i64 = ["keys", "usage_windows", "usage_metering"]
         .iter()
@@ -429,8 +397,6 @@ fn a_store_without_recoverable_rows_never_asks_the_gate() {
     assert_eq!(tags[usize::from(table::ROW)], (held, held));
 }
 
-/// Red (rg1): recoverable rows and a refusing gate: its text unchanged, the file byte-identical,
-/// because the count runs on the detect connection before the journal-mode probe.
 #[test]
 fn a_refusing_gate_leaves_the_file_byte_identical() {
     let path = scratch(RECOVERABLE);
@@ -447,12 +413,9 @@ fn a_refusing_gate_leaves_the_file_byte_identical() {
     );
     assert_eq!(asked, 1);
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    // The pinned 1.5.5 still opens it.
     assert!(open_as_155(&path).is_ok());
 }
 
-/// Red (rg3): a recoverable row written after the detect count (n0 = 0), before BEGIN EXCLUSIVE,
-/// is counted again under the lock; a refusal rolls back and every table is as it was.
 #[test]
 fn a_recoverable_row_added_after_detect_is_recounted_under_the_lock() {
     let path = scratch(NO_CREDENTIALS);
@@ -491,9 +454,6 @@ fn a_recoverable_row_added_after_detect_is_recounted_under_the_lock() {
     assert!(open_as_155(&path).is_ok());
 }
 
-/// Red (33): a kill at each step boundary (an injected failure there; the migration connection
-/// closes without COMMIT) leaves the 1.5.5 store as it was, and the next boot ends in the same
-/// store as an uninterrupted run.
 #[test]
 fn a_kill_at_each_step_converges_on_the_uninterrupted_result() {
     let reference = scratch(RECOVERABLE);
@@ -546,7 +506,6 @@ fn a_kill_at_each_step_converges_on_the_uninterrupted_result() {
     }
 }
 
-/// Reds (20), (21): nothing invented, nothing dropped.
 #[test]
 fn verify_refuses_an_altered_row_and_a_skipped_row() {
     let alter = |c: &Connection| {
@@ -633,7 +592,6 @@ fn verification_checks_later_batches_and_the_partial_tail() {
     assert_eq!(queries.load(Ordering::Relaxed), 3);
 }
 
-/// Reds (3), (4), (5): the marker verdict, before any 1.5.5 name is read; nothing written.
 #[test]
 fn the_marker_verdict_refuses_newer_older_and_unparseable_markers() {
     for (marker, word) in [
@@ -664,7 +622,6 @@ fn the_marker_verdict_refuses_newer_older_and_unparseable_markers() {
     }
 }
 
-/// Recognizable older stores get upgrade advice or a warning about 1.5.5's destructive drop.
 #[test]
 fn stores_older_than_155_are_refused_with_text_e_or_k() {
     for (version, ddl, text) in [
@@ -721,8 +678,6 @@ fn a_foreign_user_version_does_not_identify_a_busbar_store() {
     }
 }
 
-/// Red (32): the structure, not the text: a store whose tables were renamed away and back
-/// (SQLite re-quotes the stored DDL) still migrates; one differing column is UNKNOWN naming it.
 #[test]
 fn the_structure_check_survives_renames_and_names_a_differing_table() {
     let path = scratch(RECOVERABLE);
@@ -755,9 +710,6 @@ fn the_structure_check_survives_renames_and_names_a_differing_table() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
-/// Red (10): a process holding the file in WAL (as every running 1.5.5 does, idle or not) fails
-/// the journal-mode probe: LIVE_WRITER, the file byte-identical. Once it is gone, the same boot
-/// migrates.
 #[test]
 fn a_live_writer_holding_the_file_in_wal_is_refused() {
     let path = scratch(RECOVERABLE);
@@ -802,8 +754,6 @@ fn a_live_writer_holding_the_file_in_wal_is_refused() {
     assert_eq!(go(path_text(&path), &mut admit, &hooks), Ok(Arm::Migrated));
 }
 
-/// Red (16): two 1.6.0 nodes booted together on one store: one migrates, the other waits on the
-/// probe, re-detects and takes the current path.
 #[test]
 fn two_nodes_booted_together_migrate_once() {
     let path = scratch(RECOVERABLE);
@@ -874,8 +824,6 @@ fn unsupported_uri_cannot_migrate_a_legacy_file() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
-/// A foreign file with its own `meta` table (other columns) has no marker: it is refused UNKNOWN, never FAILED as a
-/// data-step outage, and nothing is written.
 #[test]
 fn a_foreign_meta_table_without_the_marker_columns_is_unknown() {
     let path = ScratchDb::new();
@@ -1014,8 +962,6 @@ fn an_oversized_denylist_row_that_cannot_fit_a_scan_page_with_continuation_is_re
     );
 }
 
-/// Issue #15: a SQLite error during migration `COMMIT` can leave the on-disk outcome ambiguous,
-/// so the diagnostic must report an unknown outcome rather than promising "nothing was written".
 #[test]
 fn migration_commit_error_reports_unknown_outcome_not_nothing_written() {
     use busbar_plugin_sdk::fail::failed;
