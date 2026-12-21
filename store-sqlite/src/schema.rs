@@ -1,31 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE NATIVE FILE: its three tables, its physical format, the empty-origin barrier that makes a 1.5.5 open fail
-//! on it, and the classification of a file (empty, this build's, or neither). Round 31: no lifecycle, no session
-//! and no historical catalogue here; `migrate.rs` converts the 1.5.5 file and `engine.rs` serves the result.
+//! Native SQLite schema, empty-origin barrier, and `db_path` location parsing.
 
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-/// The store's physical format (STORE-TRANSACTIONS r39: the slot era with epoch-bearing candidates is 3; 1 and 2
-/// are pre-release datasets `open` refuses).
+// Physical format v3 (epoch-bearing slot rows); v1 and v2 are refused on open.
 pub(crate) const PHYSICAL_VERSION: u32 = 3;
-/// The r7 slot era (no epoch rows): refused like the receipt era.
 pub(crate) const SLOT_ERA_VERSION: u32 = 2;
-/// The pre-release receipt era.
 pub(crate) const RECEIPT_ERA_VERSION: u32 =
     busbar_plugin_sdk::typed::store::plumbing::RECEIPT_ERA_VERSION;
-/// The explanation a receipt-era or r7-slot-era dataset is refused with.
 pub(crate) const RECEIPT_ERA_REFUSAL: &str =
     busbar_plugin_sdk::typed::store::plumbing::RECEIPT_ERA_REFUSAL;
 
-/// Records plus per-(writer, slot) rows.
 pub(crate) const DDL: &str = "CREATE TABLE meta(key TEXT PRIMARY KEY NOT NULL,value BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE records(namespace BLOB NOT NULL CHECK(typeof(namespace)='blob' AND length(namespace)=16),key BLOB NOT NULL CHECK(typeof(key)='blob'),value BLOB NOT NULL CHECK(typeof(value)='blob'),PRIMARY KEY(namespace,key)) WITHOUT ROWID;
 CREATE TABLE slots(writer BLOB, slot INTEGER, seq INTEGER, fp BLOB, verdict INTEGER, observed INTEGER, PRIMARY KEY(writer, slot)) WITHOUT ROWID;";
 
-/// The 1.5.5 `store_revision` table, as released: the barrier is this table with triggers that abort every write.
+// Legacy `store_revision` table paired with abort triggers to block 1.5.5 binaries from opening native files.
 const REVISION_BARRIER: &str = include_str!("../tests/fixtures/store_revision.sql");
 
 pub(crate) const IDENTITY_KEYS: [&str; 3] = ["dataset", "atomic_domain", "clock_authority"];
@@ -34,7 +27,6 @@ const BARRIER_VERBS: [&str; 3] = ["INSERT", "UPDATE", "DELETE"];
 pub(crate) const CATALOGUE_BYTES: usize = 1024 * 1024;
 pub(crate) const CATALOGUE_MAX_OBJECTS: usize = 256;
 
-/// Why a file cannot be classified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Error {
     Busy(String),
@@ -110,7 +102,6 @@ fn guard_sql(table: &str, verb: &str) -> String {
     )
 }
 
-/// No object, no `user_version`, no `application_id`: a file SQLite just created.
 pub(crate) fn uninitialized(c: &Connection) -> Result<bool, Error> {
     if !catalogue(c)?.is_empty() {
         return Ok(false);
@@ -120,7 +111,6 @@ pub(crate) fn uninitialized(c: &Connection) -> Result<bool, Error> {
     Ok(version == 0 && application == 0)
 }
 
-/// Writes the native identity keys and `physical_format` marker into `meta`.
 pub(crate) fn insert_meta(c: &Connection, ids: &[[u8; 16]; 3]) -> rusqlite::Result<()> {
     let format = PHYSICAL_VERSION.to_le_bytes();
     for (key, value) in [
@@ -137,9 +127,7 @@ pub(crate) fn insert_meta(c: &Connection, ids: &[[u8; 16]; 3]) -> rusqlite::Resu
     Ok(())
 }
 
-/// Whether the file is exactly this build's schema: the three tables, the barrier and its meta rows. A migrated
-/// store keeps its 1.5.5 tables as `busbar155_*`, the rollback source (MIGRATE-ON-BOOT §5); the checks ignore
-/// them and their indexes and triggers.
+// Ignores `busbar155_*` rollback tables left in place after a 1.5.5 migration.
 pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
     let mut catalog = catalogue(c)?;
     catalog.retain(|o| !o.table.starts_with("busbar155_"));
@@ -191,8 +179,7 @@ pub(crate) fn current_schema(c: &Connection) -> Result<bool, Error> {
     Ok(tag == [1] && source_rows == 0)
 }
 
-/// The empty-origin barrier: 1.5.5's `store_revision` with triggers that abort every write, so a 1.5.5 open of this
-/// file fails at its seed. Idempotent over this build's schema; any other schema is `Changed`.
+// Installs `store_revision` with write-abort triggers so 1.5.5 binaries fail on open.
 pub(crate) fn install_empty_origin(c: &Connection) -> Result<(), Error> {
     let count: i64 = sql(c.query_row(
         "SELECT count(*) FROM meta WHERE key='empty_origin'",
@@ -214,15 +201,12 @@ pub(crate) fn install_empty_origin(c: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-/// The configured `db_path` as the file SQLite will open: the path itself, or the file a `file:` URI names, made
-/// absolute; `:memory:` and its URI spellings answer `:memory:`. Anything this build cannot name is `Unsupported`.
 pub(crate) struct Location {
     pub(crate) path: PathBuf,
     pub(crate) create: bool,
 }
 
-/// The configured location as written, with no file-system access: the plain path, or the file a `file:` URI names
-/// (decoded, not yet made absolute); `:memory:` and its URI spellings answer `:memory:` and `true` (nothing to resolve). `check` refuses with this.
+// Parses plain paths and `file:` URIs without filesystem I/O; returns `(location, is_memory)`.
 pub(crate) fn parsed_path(input: &Path) -> Result<(Location, bool), Error> {
     let mut create = true;
     let text = input

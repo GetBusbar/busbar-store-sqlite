@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! OP-S3 (ARCH X08): the 1.5.5 data step copies every table no core-kind tag reads as opaque legacy rows
-//! (`R0_ROW`: the table id, then the row's cells as stored). The store gives no column a meaning: it groups,
-//! clamps and converts nothing, so every count arrives exactly as the 1.5.5 table holds it and core's migrate
-//! (with the plane's legacy map) is the one reader of what a column means.
+//! Verifies 1.5.5 legacy tables are copied cell-for-cell as opaque `R0_ROW`/`R0_HEAD` records without clamping or interpretation.
 
 use crate::cells::{self, Cell};
 use crate::migrate::Arm;
@@ -14,10 +11,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
 
-/// The 1.5.5 tables no core-kind tag reads, other than the store's bookkeeping.
 const LEGACY: [&str; 3] = ["keys", "usage_windows", "usage_metering"];
 
-/// One stored value as an owned cell image, comparable with a decoded cell.
 #[derive(Debug, Clone, PartialEq)]
 enum Owned {
     Null,
@@ -49,7 +44,6 @@ impl Owned {
     }
 }
 
-/// Every row of `busbar155_<table>`, each as its cells in the table's column order, sorted.
 fn source_rows(c: &Connection, name: &str) -> Vec<Vec<Owned>> {
     let mut st = c
         .prepare(&format!("SELECT * FROM busbar155_{name}"))
@@ -66,7 +60,6 @@ fn source_rows(c: &Connection, name: &str) -> Vec<Vec<Owned>> {
     rows
 }
 
-/// The legacy rows in IMPORT, by table id: each row's cells after the table id, sorted.
 fn legacy_rows(rows: &[(Vec<u8>, Vec<u8>)]) -> BTreeMap<String, Vec<Vec<Owned>>> {
     let mut out: BTreeMap<String, Vec<Vec<Owned>>> = BTreeMap::new();
     for (key, value) in rows {
@@ -93,8 +86,6 @@ fn legacy_rows(rows: &[(Vec<u8>, Vec<u8>)]) -> BTreeMap<String, Vec<Vec<Owned>>>
     out
 }
 
-/// Every legacy table arrives row for row and cell for cell; no row is written under the retired tags whose
-/// column order carried plane meaning.
 #[test]
 fn r0_rows_copy_every_legacy_table_cell_for_cell() {
     let path = scratch(RECOVERABLE);
@@ -132,9 +123,6 @@ fn r0_rows_copy_every_legacy_table_cell_for_cell() {
     );
 }
 
-/// Money: the counts arrive exactly as stored, with no clamp and no grouping: a negative counter stays negative
-/// (what it means is core's), the largest counter stays whole, a usage row with no head row stays one row, and the
-/// totals of every counter column over the legacy rows equal the 1.5.5 table's own totals.
 #[test]
 fn r0_rows_round_trip_totals_exact() {
     let path = scratch(RECOVERABLE);
@@ -208,8 +196,6 @@ fn r0_rows_round_trip_totals_exact() {
     }
 }
 
-/// The data step names no column and no plane concept of the tables it copies: the store gives them no meaning.
-/// (It names its own legacy tables only to state each one's role, DESIGN-REFINE R2.)
 #[test]
 fn r0_rows_carry_no_column_meaning() {
     let source = include_str!("../migrate.rs");
@@ -225,10 +211,6 @@ fn r0_rows_carry_no_column_meaning() {
     }
 }
 
-/// DESIGN-REFINE R2: one `R0_HEAD` per legacy table, before core reads its rows: key = the tag and the TEXT table
-/// id; value = the TEXT table id, INT role (the retired tag its records held in 1.5.5), INT `pk_cells`, then one
-/// TEXT name per cell that follows the table id in each of its rows. Every legacy row has exactly as many cells
-/// after its table id as its head names, and exactly `pk_cells` key cells after its table id.
 #[test]
 fn r0_rows_head_names_every_cell() {
     let path = scratch(RECOVERABLE);

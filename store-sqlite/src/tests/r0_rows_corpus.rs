@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! MG-8: the rows this store emits for a real 1.5.5 database equal the engine corpus rows (busbar
-//! `crates/busbar-migrate/corpus/1.5.5/<case>/records.tsv`, card MG-4), head for head and cell for cell.
-//!
-//! Each case is a checked-in script, `tests/fixtures/1.5.5/<case>.sql`: the 1.5.5 schema of this store (the
-//! `SCHEMA` of store-sqlite v1.0.6 `store-sqlite/src/lib.rs` lines 53-192, the store tag busbar v1.5.5 pins) and
-//! the rows of the case. The database is built from it at test time, this store's own migrate runs over it, and the
-//! `R0_HEAD` and `R0_ROW` rows it emits are rendered in the corpus's own line format and compared with the corpus
-//! file beside the script (`<case>.records.tsv`, a byte copy of the engine's, immutable). Counts are integers and
-//! compare exactly. The head's primary-key column names are the first `pk_cells` column names of the table: this
-//! store's physical names are the 1.5.5 reference names.
+//! Verifies emitted `R0_HEAD` and `R0_ROW` records for 1.5.5 fixtures match the checked-in `.records.tsv` corpus.
 
 use crate::cells::{self, Cell};
 use crate::migrate::Arm;
@@ -18,7 +9,6 @@ use crate::migrate_tests::{admit, go, import, path_text, quick, ScratchDb};
 use busbar_plugin_sdk::store as wire;
 use rusqlite::Connection;
 
-/// The engine corpus cases that have records: the case name, its 1.5.5 script and the engine's rows.
 const CASES: [(&str, &str, &str); 2] = [
     (
         "keys_reach",
@@ -32,7 +22,6 @@ const CASES: [(&str, &str, &str); 2] = [
     ),
 ];
 
-/// One cell in the corpus's text form: `n`, `i:<integer>` or `t:<text>`.
 fn render(cell: &Cell<'_>) -> String {
     match cell {
         Cell::Null => "n".to_owned(),
@@ -56,7 +45,6 @@ fn int_of(cell: Option<&Cell<'_>>) -> i64 {
     }
 }
 
-/// The `head` and `row` lines of the emitted IMPORT rows, sorted.
 fn emitted(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<String> {
     let mut out = Vec::new();
     for (key, value) in rows {
@@ -96,7 +84,6 @@ fn emitted(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<String> {
     out
 }
 
-/// The corpus's `head` and `row` lines, sorted (its comments and blank lines dropped).
 fn expected(tsv: &str) -> Vec<String> {
     let mut lines: Vec<String> = tsv
         .lines()
@@ -114,8 +101,6 @@ fn build(script: &str) -> ScratchDb {
     path
 }
 
-/// For every engine corpus case that has records: this store's emitter over the case's real 1.5.5 database gives the
-/// corpus rows, every head and every cell, exactly.
 #[test]
 fn corpus_rows_match_engine() {
     for (case, script, tsv) in CASES {

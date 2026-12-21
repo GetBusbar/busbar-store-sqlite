@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The engine's request-bytes entries, for the tests that build wire requests: each decodes as the SDK's store
-//! adapter does, runs the engine's typed entry and writes the answer records into a `Reply`.
+//! Test shim exposing raw request-byte entrypoints on [`Engine`].
 
 use super::*;
 use busbar_plugin_sdk::typed::store::plumbing;
 use busbar_plugin_sdk::typed::store::{Bad, Read, Rows, Scan, Values};
 
-/// Copy each answer record of `bytes` into `out`.
 fn copy(bytes: &[u8], out: &mut impl Writer) {
     let mut recs = Records::new(bytes);
     while let Some(rec) = recs.next_rec() {

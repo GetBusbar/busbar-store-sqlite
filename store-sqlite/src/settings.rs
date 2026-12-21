@@ -6,12 +6,9 @@ use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::fail::{refused, Fail};
 
-/// The operator's settings, parsed and nothing more: validation runs this alone, before any database is opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
-    /// The database file (or an in-memory spelling).
     pub(crate) db_path: String,
-    /// SQLite's busy timeout, in ms; never negative, at most [`MAX_BUSY_MS`].
     pub(crate) busy_timeout_ms: u64,
 }
 
@@ -38,8 +35,6 @@ impl Settings {
         })
     }
 
-    /// The spelling of `db_path` alone, with no file-system access (`check`): a location `open` refuses as unsupported
-    /// is refused here with the same text; resolving it is `open`'s.
     pub(crate) fn check_location(&self) -> Result<(), Fail> {
         crate::schema::parsed_path(std::path::Path::new(&self.db_path))
             .map(drop)
@@ -51,7 +46,6 @@ const DEFAULT_DB_PATH: &str = "busbar-governance.db";
 const DEFAULT_BUSY_MS: u64 = 5000;
 const BAD_CONFIG: &str = "invalid sqlite plugin config";
 
-/// The JSON type a refusal names in place of the value.
 fn json_type(v: &serde_json::Value) -> &'static str {
     match v {
         serde_json::Value::Null => "null",
@@ -63,19 +57,14 @@ fn json_type(v: &serde_json::Value) -> &'static str {
     }
 }
 
-/// The largest busy timeout this store honors, in ms: under core's 30 s store call budget (submit_watched), with room for more than one busy wait plus an fsync.
-/// 1.5.x accepted up to 2^31 ms; `settle` clamps an older bag to this and says so.
+// Capped below core's 30 s store call deadline to leave room for busy waits plus fsync.
 pub(crate) const MAX_BUSY_MS: u64 = 25_000;
 
-/// What `open` learned from the bag.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Settled {
     pub(crate) settings: Settings,
-    /// The most request bytes one entry accepts; `usize::MAX` = host admission only.
     pub(crate) budget: usize,
-    /// The canonical bag, when the bag held anything the store converts or drops; `None` = it was canonical.
     pub(crate) canonical: Option<Vec<u8>>,
-    /// One WARN line per conversion (names each dropped or clamped key, and for numeric adjustments only the bound or integer size, never arbitrary values).
     pub(crate) lines: Vec<String>,
 }
 
@@ -83,10 +72,7 @@ fn config(text: String) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
-/// The typed reading v1.0.6 kept a number by: an unsigned whole number. A token written with a sign is not one,
-/// `-0` included. The sign is read from the token as written (`token`), never from the parsed value: a JSON stack
-/// that keeps exact numbers (`arbitrary_precision`) parses `-0` to the integer 0 and drops its sign; 1.5.5 read
-/// it as a float and used its default.
+// Check raw token sign because `arbitrary_precision` parses `-0` as integer 0, whereas 1.5.5 treated it as float.
 fn whole(token: &serde_json::value::RawValue, value: &serde_json::Value) -> Option<u64> {
     match value {
         serde_json::Value::Number(n) if !token.get().starts_with('-') => n.as_u64(),
@@ -94,24 +80,16 @@ fn whole(token: &serde_json::value::RawValue, value: &serde_json::Value) -> Opti
     }
 }
 
-/// THE SETTINGS BAG RULE (round 31: `open` and `check` convert, on every load path). From 1.5.5 the bag keeps what
-/// store-sqlite v1.0.6 read: `db_path`, and `busy_timeout_ms` when its typed reading is a whole number (clamped to
-/// [`MAX_BUSY_MS`], with a line); 1.6 adds `input_budget_bytes`. Every other key is dropped with one line naming it, and
-/// a converted (1.5.x) bag's `input_budget_bytes` under `max_out` is dropped with its line, so it always opens (u1).
-/// A canonical bag answers `canonical: None`, so a second `open` of the returned CONFIG is a fixed point.
-///
-/// # Errors
-/// REFUSED R_CONFIG: malformed JSON, a bag that is not an object, or a kept setting that is not valid.
+// Normalizes legacy 1.5.x config bags (clamping `busy_timeout_ms`, dropping unknown keys); returns `canonical: None`
+// when already canonical so re-opening the settled bag is a fixed point.
 pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
-    // Each value is kept as its token so `whole` sees the sign as written; keys sort and a repeated key keeps its
-    // last value, as a JSON object map does.
+    // Keep raw tokens so `whole` sees written signs; BTreeMap sorts keys and retains last value on duplicates.
     let bag: Option<BTreeMap<String, &serde_json::value::RawValue>> =
         if bytes.trim_ascii().is_empty() {
             None
         } else {
             match serde_json::from_slice(bytes) {
                 Ok(bag) => bag,
-                // Not an object (or not JSON): name what it is. Reached only on a refusal.
                 Err(e) => {
                     return Err(config(
                         match serde_json::from_slice::<serde_json::Value>(bytes) {
@@ -157,9 +135,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             .filter(|n| *n > 0)
             .ok_or_else(|| config("input_budget_bytes must be a positive integer".into()))?,
     };
-    // u1 (designer 1, STORE-ATOMIC-POINTS): a bag `settle` converts is a 1.5.x bag. Its budget under `max_out` is
-    // dropped with its line, so an upgraded config always opens; a current bag keeps what it says and
-    // `budget_floor` refuses it.
+    // Converted 1.5.x bags drop sub-`max_out` budgets so upgrades always open; current bags are refused by `budget_floor`.
     let max_out = crate::engine::OUT_MAX;
     if !lines.is_empty() && budget < max_out {
         kept.remove("input_budget_bytes");
@@ -205,12 +181,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
     })
 }
 
-/// B1 (STORE-ATOMIC, lane 1A): the store's declared `max_out` is the ONE commit bound core sizes a commit by
-/// (row 12b, S5 (a)), so an instance input budget under it would refuse, R_INVALID for ever, a commit core is
-/// entitled to send: `open` refuses such a budget, naming both numbers. No budget (`usize::MAX`) is above it.
-///
-/// # Errors
-/// REFUSED R_CONFIG: a budget below `max_out`.
+// Refuse budgets below `max_out`: core sizes commits up to `max_out`, so a smaller budget would reject valid commits.
 pub(crate) fn budget_floor(budget: usize) -> Result<(), Fail> {
     let max_out = crate::engine::OUT_MAX;
     if budget < max_out {

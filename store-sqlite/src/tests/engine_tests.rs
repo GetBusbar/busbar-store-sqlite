@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The store's own cases over raw candidates (STORE-TRANSACTIONS §8 item 18, the memory subset of the SDK store
-//! cases), driven through the engine with no host: requests are encoded with the SDK's own records, answers
-//! decoded with them. The store's clock is SQLite's own, so a time guard is built from `now(&e)`.
+//! Direct engine tests over raw wire records (slots, fences, predicates, scans, budgets, and durability).
 
 use crate::engine::Engine;
 use crate::schema::PHYSICAL_VERSION;
@@ -34,7 +32,6 @@ mod capacity_tests;
 #[path = "hot_path_alloc_tests.rs"]
 mod hot_path_alloc_tests;
 
-/// An engine over a fresh in-memory file whose three identities are the constants above.
 fn engine() -> Engine {
     engine_with(usize::MAX)
 }
@@ -46,13 +43,13 @@ fn engine_with(budget: usize) -> Engine {
     Engine::open(&settings, budget, &mut identities()).expect("opens")
 }
 
-/// A condition: (namespace, key, expected). `None` = ABSENT.
+// (namespace, key, expected); `None` means ABSENT.
 type Condition = ([u8; 16], Vec<u8>, Option<Vec<u8>>);
 
 enum Mutation {
     Put([u8; 16], Vec<u8>, Vec<u8>),
     Delete([u8; 16], Vec<u8>),
-    /// namespace, prefix, exact key length
+    // (namespace, prefix, exact_length)
     Range([u8; 16], Vec<u8>, u64),
 }
 
@@ -176,7 +173,6 @@ fn encode(c: &Candidate) -> Vec<u8> {
     w.as_bytes().to_vec()
 }
 
-/// A deterministic stand-in for the host's digest: equal bytes, equal fingerprint.
 fn fp_of(bytes: &[u8]) -> [u8; 32] {
     let mut fp = [0u8; 32];
     for (i, b) in bytes.iter().enumerate() {
@@ -214,7 +210,6 @@ fn code(e: &Engine, c: &Candidate) -> u32 {
     commit(e, c).code
 }
 
-/// The store's own UTC, as `clock` answers it.
 fn now(e: &Engine) -> u64 {
     let mut out = Reply::new();
     e.clock(&DATASET, &mut out).expect("the clock answers");
@@ -381,8 +376,6 @@ fn is_invalid(fail: &Fail) -> bool {
     fail.code() == refused::R_INVALID
 }
 
-// ---- the slot mechanic (items 8.1-8.4, 8.9, 8.10) ----
-
 #[test]
 fn a_first_commit_applies_and_a_replay_answers_the_recorded_verdict_at_its_original_time() {
     let e = engine();
@@ -396,7 +389,6 @@ fn a_first_commit_applies_and_a_replay_answers_the_recorded_verdict_at_its_origi
     e.connection()
         .execute("UPDATE slots SET observed = ?1", [recorded as i64])
         .unwrap();
-    // The same candidate again: the recorded verdict at the recorded time, and nothing re-applied.
     let replay = commit(&e, &c);
     assert_eq!(
         (replay.code, replay.observed_at),
@@ -405,9 +397,6 @@ fn a_first_commit_applies_and_a_replay_answers_the_recorded_verdict_at_its_origi
     assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
 }
 
-/// The slot judgement runs before fences, the guard and predicates: a retried candidate whose own write has made
-/// its predicate false, or whose fence has since moved, still answers its recorded verdict, and an earlier
-/// sequence is STALE whatever its conditions would say now.
 #[test]
 fn a_replay_answers_its_record_even_when_its_conditions_no_longer_hold() {
     let e = engine();
@@ -449,7 +438,6 @@ fn an_equal_sequence_with_other_bytes_is_an_op_id_conflict_and_an_earlier_one_is
         wire::COMMIT_STALE
     );
     assert_eq!(get(&e, b"k"), Some(b"1".to_vec()), "neither wrote anything");
-    // A later sequence on the same slot is a fresh evaluation.
     assert_eq!(
         code(&e, &candidate(4, 6, vec![put(b"k", b"4")])),
         wire::COMMIT_APPLIED
@@ -465,7 +453,6 @@ fn a_recorded_conflict_and_a_recorded_time_guard_failure_replay_as_they_were() {
     assert_eq!(code(&e, &conflict), wire::COMMIT_CONDITION_CONFLICT);
     assert_eq!(code(&e, &conflict), wire::COMMIT_CONDITION_CONFLICT);
 
-    // The store's own clock is far past the epoch, so a guard that ended in 1970 has already failed.
     let before = |n: u64| wire::TimeGuard {
         flags: wire::TIME_BEFORE,
         _r: 0,
@@ -516,7 +503,6 @@ fn a_self_fenced_commit_applies_without_a_slot_row_and_every_send_evaluates() {
     let mut c = candidate(1, 0, vec![put(b"k", b"v")]);
     c.slot = wire::SLOT_SELF_FENCED;
     assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
-    // No slot row: the same candidate is evaluated again, not replayed.
     c.predicates = vec![absent(b"k")];
     assert_eq!(code(&e, &c), wire::COMMIT_CONDITION_CONFLICT);
 }
@@ -529,8 +515,6 @@ fn a_candidate_for_another_dataset_is_refused() {
     assert!(is_invalid(&try_commit(&e, &c).expect_err("refused")));
 }
 
-// ---- fences, guard, predicates (M1 steps 3-4) ----
-
 #[test]
 fn a_failed_fence_answers_fenced_and_leaves_no_slot_record() {
     let e = engine();
@@ -539,7 +523,6 @@ fn a_failed_fence_answers_fenced_and_leaves_no_slot_record() {
     c.fences = vec![exact(b"root", b"r1")];
     assert_eq!(code(&e, &c), wire::COMMIT_FENCED);
     assert_eq!(get(&e, b"k"), None);
-    // The same sequence now applies: the fenced send recorded nothing (C2).
     assert_eq!(
         code(&e, &candidate(2, 1, vec![put(b"root", b"r1")])),
         wire::COMMIT_APPLIED
@@ -559,7 +542,6 @@ fn a_fence_and_a_predicate_on_one_address_are_independent_sets() {
     c.predicates = vec![exact(b"root", b"r1")];
     c.slot = 1;
     assert_eq!(code(&e, &c), wire::COMMIT_APPLIED);
-    // An empty or other value is FENCED, never an error (C3).
     for value in [&b""[..], b"other"] {
         let mut stale = candidate(3, 1, vec![put(b"k", b"w")]);
         stale.slot = 2;
@@ -580,7 +562,6 @@ fn the_time_guard_is_judged_on_the_stores_own_clock_before_any_predicate() {
     inside.slot = 1;
     inside.predicates = conflicting;
     inside.guard = window(&e, -1000, 1000);
-    // Inside the window the predicate decides.
     assert_eq!(code(&e, &inside), wire::COMMIT_CONDITION_CONFLICT);
     let mut after = candidate(3, 1, vec![put(b"k", b"v")]);
     after.slot = 2;
@@ -604,8 +585,6 @@ fn predicates_see_the_pre_mutation_state_and_absent_means_never_written() {
     assert_eq!(code(&e, &swap), wire::COMMIT_APPLIED);
     assert_eq!(get(&e, b"k"), Some(b"3".to_vec()));
 }
-
-// ---- mutations, generations, G1 and G2 ----
 
 #[test]
 fn a_put_then_a_delete_leaves_no_key_and_an_empty_value_is_a_value() {
@@ -666,7 +645,6 @@ fn each_applied_commit_bumps_the_generation_of_every_namespace_it_mutated_once()
     other.slot = 1;
     assert_eq!(code(&e, &other), wire::COMMIT_APPLIED);
     assert_eq!(scan(&e, b"", None, 10).generation, 1, "another namespace");
-    // A conflict mutates nothing, so it bumps nothing.
     let mut conflict = candidate(3, 1, vec![put(b"a", b"9")]);
     conflict.slot = 2;
     conflict.predicates = vec![absent(b"a")];
@@ -677,7 +655,6 @@ fn each_applied_commit_bumps_the_generation_of_every_namespace_it_mutated_once()
 #[test]
 fn a_generation_condition_reads_the_named_namespaces_generation() {
     let e = engine();
-    // Generation 0 is the absence of the record: `scan_guard(NS, 0)` is ABSENT on key NS.
     let mut guard = candidate(
         1,
         1,
@@ -689,7 +666,6 @@ fn a_generation_condition_reads_the_named_namespaces_generation() {
         code(&e, &candidate(2, 2, vec![put(b"a", b"1")])),
         wire::COMMIT_APPLIED
     );
-    // NS is now at generation 1: the same guard conflicts, and EXACT(1) holds.
     let mut stale = candidate(
         3,
         1,
@@ -722,7 +698,6 @@ fn a_slot_namespace_delete_range_closes_exactly_that_writers_slot_rows() {
     assert_eq!(code(&e, &a), wire::COMMIT_APPLIED);
     let first_b = commit(&e, &b);
     assert_eq!(first_b.code, wire::COMMIT_APPLIED);
-    // Closure by a third writer (a self-closure is core's `admit` refusal, never the store's concern).
     let mut close = candidate(
         9,
         0,
@@ -731,7 +706,6 @@ fn a_slot_namespace_delete_range_closes_exactly_that_writers_slot_rows() {
     close.writer = [4; 16];
     close.slot = wire::SLOT_SELF_FENCED;
     assert_eq!(code(&e, &close), wire::COMMIT_APPLIED);
-    // The closed writer's row is gone: its old candidate evaluates fresh again. The other writer still replays.
     let mut again = candidate(1, 1, vec![put(b"a", b"1")]);
     again.predicates = vec![absent(b"a")];
     assert_eq!(
@@ -785,8 +759,6 @@ fn the_sdk_decode_refuses_the_g2_shapes_before_the_engine_writes_anything() {
     }
     assert_eq!(get(&e, b"k"), None);
 }
-
-// ---- read and scan ----
 
 #[test]
 fn a_read_names_a_value_per_address_in_order_and_the_guard_can_refuse_it() {
@@ -853,7 +825,6 @@ fn a_continued_scan_whose_generation_moved_is_stale_unless_it_allows_change() {
     assert_eq!(stale.code, wire::SCAN_STALE);
     assert!(stale.rows.is_empty());
     assert_eq!(stale.generation, page.generation + 1);
-    // A continuation with a cursor but no generation, and a zero page, are refused.
     assert!(is_invalid(
         &try_scan(&e, NS, b"", Some(b"a"), None, 10, u64::MAX)
             .err()
@@ -869,7 +840,6 @@ fn a_continued_scan_whose_generation_moved_is_stale_unless_it_allows_change() {
             .err()
             .expect("refused")
     ));
-    // ALLOW_CHANGE continues past a moved generation, even when the request also names the generation it began at.
     let mut w = Reply::new();
     w.put_pod(
         wire::tag::SCAN_HEAD,
@@ -1018,7 +988,6 @@ fn the_byte_budget_never_gives_a_false_exhaustion_or_an_oversized_page() {
         (exact.rows.len(), exact.continuation),
         (3, wire::SCAN_EXHAUSTED)
     );
-    // One row larger than the whole budget: nothing can be paged, so the scan is refused, not "exhausted".
     assert!(is_invalid(
         &try_scan(&e, NS, b"", None, None, 10, 3)
             .err()
@@ -1051,8 +1020,6 @@ fn bounded_page_selection_matches_a_full_sort_on_every_page() {
     }
 }
 
-// ---- facts and the budget ----
-
 #[test]
 fn info_states_a_local_dataset_and_clock_answers_the_same_authority() {
     let e = engine();
@@ -1062,7 +1029,6 @@ fn info_states_a_local_dataset_and_clock_answers_the_same_authority() {
         (DATASET, ATOMIC, AUTHORITY)
     );
     assert_eq!(info.physical_version, PHYSICAL_VERSION);
-    // `FB_EPHEMERAL` is a static fact this store does not declare, so `info` never answers DUR_EPHEMERAL.
     assert_eq!(info.durability, wire::DUR_LOCAL);
     let mut out = Reply::new();
     e.clock(&DATASET, &mut out).expect("the clock answers");
@@ -1139,8 +1105,6 @@ fn a_read_or_scan_over_the_input_budget_is_refused_and_exactly_the_budget_answer
     ));
 }
 
-/// Drop's ROLLBACK is best effort. A connection left inside a transaction (a failed ROLLBACK) is ended by the next
-/// entry instead of failing every later BEGIN until restart.
 #[test]
 fn an_entry_ends_a_transaction_a_failed_rollback_left_open() {
     let e = engine();
@@ -1169,9 +1133,6 @@ fn the_configured_busy_timeout_reaches_the_connection() {
     assert_eq!(applied, 250);
 }
 
-// ---- the file: identity, restart, slot growth, SQL shapes ----
-
-/// A scratch file path under the system temp directory, removed with its sidecars when dropped.
 struct Scratch(std::path::PathBuf);
 
 impl Scratch {
@@ -1200,8 +1161,6 @@ impl Drop for Scratch {
     }
 }
 
-/// The mint a new file draws its three identities from: the constants above, so every candidate the helpers
-/// build (DATASET) binds to it and every answer names AUTHORITY, whether the file is in memory or on disk.
 fn identities() -> impl FnMut() -> Result<[u8; 16], String> {
     let mut ids = [DATASET, ATOMIC, AUTHORITY].into_iter();
     move || ids.next().ok_or("no identity".to_owned())
@@ -1218,7 +1177,6 @@ fn a_reopened_file_keeps_its_identity_its_records_and_its_slot_rows() {
         assert_eq!(done.code, wire::COMMIT_APPLIED);
         (e.info_rec(), c, done.observed_at)
     };
-    // The new engine's own mint would answer different identities: the file's are kept.
     let mut other = || Ok([0xAA; 16]);
     let e = Engine::open(&settings, usize::MAX, &mut other).expect("reopens");
     let info = e.info_rec();
@@ -1329,8 +1287,6 @@ fn a_file_that_is_not_this_builds_schema_is_refused_and_left_alone() {
     assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
 }
 
-/// A native-shaped file whose meta row holds a value of the wrong type is foreign (R_VERSION UNKNOWN), never a
-/// read failure core would retry.
 #[test]
 fn a_native_file_with_a_mistyped_meta_value_is_refused_as_unknown() {
     let scratch = Scratch::new("mistyped-meta");
@@ -1347,8 +1303,6 @@ fn a_native_file_with_a_mistyped_meta_value_is_refused_as_unknown() {
     assert!(fail.text().starts_with("UNKNOWN"), "{}", fail.text());
 }
 
-/// An identity meta row of the wrong length is what the file holds (UNKNOWN), not a read failure: the identity and
-/// format reads share the catalogue's error classes, where only SQLite's own failures are FAILED.
 #[test]
 fn a_native_file_with_a_short_identity_is_refused_as_unknown() {
     let scratch = Scratch::new("short-identity");
@@ -1365,7 +1319,6 @@ fn a_native_file_with_a_short_identity_is_refused_as_unknown() {
     assert!(fail.text().starts_with("UNKNOWN"), "{}", fail.text());
 }
 
-/// A file that is not SQLite at all fails the open with SQLite's own reason, not a textless failure.
 #[test]
 fn a_file_that_is_not_sqlite_fails_with_sqlites_reason_and_is_left_alone() {
     let scratch = Scratch::new("not-sqlite");
@@ -1386,7 +1339,6 @@ fn a_file_that_is_not_sqlite_fails_with_sqlites_reason_and_is_left_alone() {
 
 #[test]
 fn a_writers_slot_rows_are_bounded_by_its_slots_not_its_commits() {
-    // LR-118: one row per (writer, slot), however many commits cycle through the slots.
     const PEAK: u32 = 8;
     let scratch = Scratch::new("growth");
     let e = Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect("creates");
@@ -1439,7 +1391,6 @@ fn the_slot_extremes_the_wire_admits_are_stored_exactly() {
 
 #[test]
 fn both_scan_statements_seek_the_primary_key_without_a_sort() {
-    // WASTE-STORES W14.
     let e = engine();
     let c = e.connection();
     for statement in [crate::engine::SCAN_FROM, crate::engine::SCAN_AFTER] {
@@ -1507,8 +1458,6 @@ fn warm_operations_compile_no_statements() {
     );
 }
 
-// Compare every page shape with the byte-prefix model over empty keys, 0x00/0xFF runs,
-// the prefix itself and its neighbours. Empty BLOB keys belong to the empty prefix.
 #[test]
 fn scan_seek_matches_the_prefix_model() {
     let e = engine();
@@ -1621,8 +1570,6 @@ fn scan_seek_matches_the_prefix_model() {
     }
 }
 
-// Compare bounded range deletion with the byte-prefix and exact-length model,
-// including the empty key and prefixes longer than the stack successor buffer.
 #[test]
 fn bounded_range_delete_matches_the_prefix_model() {
     let e = engine();
@@ -1982,8 +1929,6 @@ fn end_to_end_migration_cold_chain_and_open_location_handoff() {
     drop(e);
 }
 
-/// A group- or world-accessible 1.5.5 file is refused by `opened`'s owner-only check before the data step: the gate is
-/// never asked and the file stays byte-identical (still a 1.5.5 file). Tightened to 0600, the same file migrates and opens.
 #[cfg(unix)]
 #[test]
 fn a_group_or_world_accessible_155_file_is_refused_before_the_data_step_writes() {

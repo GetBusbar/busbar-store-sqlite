@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE COLD SIBLING of the request-path modules (LINT-RULES LR-157): the text a failure keeps, made only when
-//! an op or an open fails, out of line and outside the request-path marker.
+//! Cold-path error formatting and open-time host helpers, kept out of line from request-path modules.
 
 use busbar_plugin_sdk::fail::{failed, Fail};
 use busbar_plugin_sdk::host::{Digest, Hash, HostExt};
 use busbar_plugin_sdk::secure::SecureVec;
 
-/// A SQLite error as FAILED: BUSY or LOCKED is contention (F_BUSY), TooBig is F_LIMIT,
-/// DatabaseCorrupt or ConstraintViolation is F_INTERNAL, and anything else is F_UNAVAILABLE.
-/// SQLite's own text (it names a cause and at most a table or column, never a stored value) is the diagnostic.
+// SQLite error strings name causes and schema identifiers, never stored values.
 #[cold]
 #[inline(never)]
 pub(crate) fn db(e: rusqlite::Error) -> Fail {
@@ -26,7 +23,6 @@ pub(crate) fn db(e: rusqlite::Error) -> Fail {
     Fail::failed_because(code, format!("sqlite: {e}"))
 }
 
-/// The failure of creating the database file.
 #[cfg(unix)]
 #[cold]
 #[inline(never)]
@@ -37,21 +33,18 @@ pub(crate) fn create_failed(error: &std::io::Error) -> Fail {
     )
 }
 
-/// The open's refusal text when the migration gate declines.
 #[cold]
 #[inline(never)]
 pub(crate) fn config_text(text: &str) -> String {
     format!("CONFIG: {text}")
 }
 
-/// The open's failure text when a host service is unavailable.
 #[cold]
 #[inline(never)]
 pub(crate) fn store_text(text: &str) -> String {
     format!("STORE: {text}")
 }
 
-/// One draw from the host's random source (open-time only); the caller rejects an all-zero identity.
 #[cold]
 #[inline(never)]
 pub(crate) fn random16(h: &impl HostExt) -> Result<[u8; 16], String> {
@@ -59,8 +52,7 @@ pub(crate) fn random16(h: &impl HostExt) -> Result<[u8; 16], String> {
         .map_err(|_| store_text("the host's random source is unavailable"))
 }
 
-/// One link of the migration's SHA-256 chain: the digest of `prev`, then the length-prefixed `key` and `value`
-/// (open-time only).
+// SHA-256(prev || len(key) || key || len(value) || value) link for migration verification.
 #[cold]
 #[inline(never)]
 pub(crate) fn chain(

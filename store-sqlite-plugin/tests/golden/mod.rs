@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The wire golden recorder (test code; the engine's busbar-plugin-test `golden::store`, which this repository does
-//! not link): drives this store's linked image through its real entries, the crossings core makes, over a
-//! deterministic host, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`.
-//! Equal transcripts are identical wire bytes.
+//! Wire golden transcript recorder over a deterministic host (`<label> <status> <hex>` per crossing).
 
 use std::fmt::Write as _;
 
@@ -17,21 +14,15 @@ use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::watch::{ENTRY_CLOSE, ENTRY_DESCRIBE, ENTRY_OPEN, ENTRY_RESUME};
 use busbar_plugin_sdk::types::{Call, Status};
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
-/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
-/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+// Thread entry owner slot required by `entry::guard_fixed` so host `random`/`crypto` serve the call.
 const SLOT: u32 = 1;
 
-/// A method's entry index (its slot), as core's guard records it.
 fn method(slot: usize) -> u8 {
     u8::try_from(slot).expect("a method slot below 56")
 }
 
-/// One crossing, recorded as a line: `f` runs as entry `entry_index` of [`SLOT`] inside the entry guard, over a
-/// MAX_OUT answer block. Returns its answer bytes.
 fn cross(
     log: &mut String,
     label: &str,
@@ -52,14 +43,11 @@ fn cross(
     bytes
 }
 
-/// Drops `handle` (an instance's close, a session's cancel: entries with no answer) inside the entry guard, as core
-/// releases it.
 fn release<T>(entry_index: u8, handle: T) {
     let _ = entry::guard_fixed(SLOT, entry_index, &mut [], |_| drop(handle));
 }
 
-/// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
-/// handle), so it is written as a fixed zero placeholder; the records are parsed and every other byte is kept.
+// Zero the `open` INSTANCE record body (a per-run heap pointer) so transcripts are deterministic.
 fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     let mut bytes = answer.to_vec();
     if label != "open" && !label.starts_with("open.") {
@@ -78,14 +66,11 @@ fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
     let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
     Some((rec_tag, usize::try_from(len).ok()?))
 }
-/// A deterministic host: a fixed clock, a counter for randomness (reset per transcript), a stable mix for every
-/// digest and MAC. A store transcript then depends only on the image and the requests.
 pub mod det {
     use std::cell::Cell;
 
@@ -93,14 +78,13 @@ pub mod det {
     use busbar_plugin_sdk::host::{alg, Host};
     use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
 
-    /// The clock every crossing reads: 2026-01-01T00:00:00Z, in nanoseconds.
+    // 2026-01-01T00:00:00Z in nanoseconds.
     const NOW_NS: u64 = 1_767_225_600_000_000_000;
 
     std::thread_local! {
         static DRAWS: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// Restart the random counter (each transcript starts at the same draw).
     pub(super) fn reset() {
         DRAWS.set(0);
     }
@@ -130,7 +114,6 @@ pub mod det {
         }
     }
 
-    /// The `n`th 16-byte draw of a transcript (1 is the first), as `random` answers it.
     pub fn draw(n: u64) -> [u8; 16] {
         let mut out = [0; 16];
         mix(0, &n.to_le_bytes(), b"random", &mut out);
@@ -168,7 +151,6 @@ pub mod det {
 
     const BASE: Host = host::<Det>();
 
-    /// The host table: `host::<Det>()` with the fixed clock.
     pub(super) static HOST: Host = Host::new(
         0,
         HostFns {
@@ -185,7 +167,6 @@ pub mod det {
     );
 }
 
-/// One store request, as core encodes it (the method's request bytes).
 #[derive(Clone, Copy)]
 pub enum StoreOp<'a> {
     Read(&'a [u8]),
@@ -194,9 +175,6 @@ pub enum StoreOp<'a> {
     Clock(&'a [u8]),
 }
 
-/// A store image's transcript over the deterministic host ([`det`]): describe; check, then open, with `settings`
-/// (answering each NEED step of the open with `answer`); info; then each of `ops` with every NEED step. The open's
-/// NEED steps are recorded as `open.<n>`.
 pub fn store(
     plugin: &'static LinkedPlugin,
     settings: &[u8],

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The settings bag rule (`settle`, what `open` and `check` run) and the D_SCHEMA that must cover every shape it
-//! accepts (IF §7.2 round 31: an older bag included).
+//! Tests for `settings::settle`, `budget_floor`, `db_path` validation, and agreement with `SETTINGS_SCHEMA`.
 
 use crate::door::SETTINGS_SCHEMA;
 use crate::settings::{budget_floor, settle, Settled, MAX_BUSY_MS};
@@ -30,7 +29,6 @@ fn settings_keep_what_155_used_and_drop_every_other_key_with_one_line_each() {
         );
     }
     assert!(settled.lines.iter().all(|l| !l.contains("SENTINEL")));
-    // The converted bag converts to itself, with nothing to report.
     let again = settle(&serde_json::to_vec(&canonical(&settled)).unwrap()).expect("accepted");
     assert_eq!(again.canonical, None);
     assert!(again.lines.is_empty());
@@ -38,9 +36,6 @@ fn settings_keep_what_155_used_and_drop_every_other_key_with_one_line_each() {
 
 #[test]
 fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
-    // C2 (v)'s corpus as `busy_timeout_ms`: kept exactly when the typed reading is a u64 (v1.0.6 `lib.rs:35-72`: an
-    // integer >= 0, any size), clamped to MAX_BUSY_MS with one report line; anything else is dropped with one line
-    // (1.5.5 used its default).
     for (token, kept) in [
         ("5000", Some("5000")),
         ("0", Some("0")),
@@ -60,8 +55,6 @@ fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
             Some(n) => format!(r#"{{"db_path":"x.db","busy_timeout_ms":{n}}}"#),
             None => r#"{"db_path":"x.db"}"#.to_owned(),
         };
-        // One line when the value is dropped or clamped (kept differs from the token); a value at the ceiling
-        // itself (`settle` keeps 0..=MAX_BUSY_MS as written) is canonical and answers none.
         let lines = usize::from(kept.is_none_or(|n| n != token));
         match settled.canonical.as_ref() {
             Some(bag) => {
@@ -76,7 +69,6 @@ fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
         }
         assert_eq!(settled.lines.len(), lines, "{token}: {:?}", settled.lines);
         assert!(settled.lines.iter().all(|l| l.contains("busy_timeout_ms")));
-        // The timeout open applies is the kept value (or the default when the value is dropped), not only the text.
         let applied = kept.map_or(5000, |n| n.parse::<u64>().expect("a whole number"));
         assert_eq!(settled.settings.busy_timeout_ms, applied, "{token}");
     }
@@ -164,7 +156,6 @@ fn the_schema_and_open_agree_on_every_bag() {
         ),
         (r#"{"input_budget_bytes":1024}"#, false),
         (r#"{"input_budget_bytes":16777215}"#, false),
-        // u1: a 1.5.x bag's budget under max_out is dropped at settle, so the upgraded bag opens.
         (
             r#"{"retired_key":{"env":"X"},"input_budget_bytes":1024}"#,
             true,
@@ -176,8 +167,6 @@ fn the_schema_and_open_agree_on_every_bag() {
         (r#"{"busy_timeout_ms":25000}"#, true),
         (r#"{"db_path":" "}"#, false),
         (r#"{"db_path":1}"#, false),
-        // A 1.5.x busy timeout core validates before `open`: a larger one is clamped and a negative one dropped
-        // at settle, so the schema accepts both and the upgraded bag boots.
         (r#"{"busy_timeout_ms":-1}"#, true),
         (r#"{"busy_timeout_ms":25001}"#, true),
         (r#"{"db_path":"gov.db","busy_timeout_ms":60000}"#, true),
@@ -207,11 +196,9 @@ fn the_schema_and_open_agree_on_every_bag() {
     for &(text, accepted) in cases {
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(validator.is_valid(&value), accepted, "schema: {text}");
-        // What `open` runs: settle, then the floor (B1); `check` runs the same (k1).
         let opens = settle(text.as_bytes()).and_then(|s| budget_floor(s.budget));
         assert_eq!(opens.is_ok(), accepted, "open: {text}");
     }
-    // A 1.5.x bag with other keys is the shape `open` accepts and the schema also covers (round 31).
     let old: serde_json::Value =
         serde_json::from_str(r#"{"retired_key":{"env":"X"},"other":1}"#).unwrap();
     assert!(validator.is_valid(&old));
@@ -220,8 +207,6 @@ fn the_schema_and_open_agree_on_every_bag() {
 
 #[test]
 fn the_busy_timeout_ceiling_stays_under_cores_30_s_store_call_budget() {
-    // Core applies one 30 s deadline to store commits and bootstrap (submit_watched); a lock wait that reaches it is a
-    // watchdog quarantine, not a plugin answer. The ceiling leaves room for more than one busy wait plus an fsync.
     const {
         assert!(
             MAX_BUSY_MS < 30_000,
@@ -230,10 +215,6 @@ fn the_busy_timeout_ceiling_stays_under_cores_30_s_store_call_budget() {
     };
 }
 
-/// TRANSPORT-SECURITY-POLICY §5 and §8 sqlite P arm: the store is a local file, so `check` declares no
-/// endpoint and the store carries no transport rule, loopback test or acceptance key of its own. Core
-/// therefore never has a TLS verdict to give for it. The `Endpoints` writer cannot be built outside the ABI
-/// crate, so this reads the one source that could state one.
 #[test]
 fn check_declares_no_endpoint_and_the_store_has_no_transport_rule() {
     let door = include_str!("../door.rs");
@@ -249,8 +230,6 @@ fn check_declares_no_endpoint_and_the_store_has_no_transport_rule() {
     }
 }
 
-/// `input_budget_bytes` bounds the work one entry does: the door states it as the store's own `admit`, which the SDK's
-/// adapter runs on the request size before any decode and before the host hashes a candidate.
 #[test]
 fn the_door_admits_the_input_budget_as_the_stores_own_admit() {
     let door = include_str!("../door.rs");
@@ -261,8 +240,6 @@ fn the_door_admits_the_input_budget_as_the_stores_own_admit() {
     );
 }
 
-/// `settle` reads `input_budget_bytes` with `as_u64`, so the schema states the unsigned integer-token profile: a
-/// mathematically integral `1e3` or `1024.0` is refused by both, never accepted by the schema and refused at open.
 #[test]
 fn input_budget_bytes_declares_the_unsigned_integer_token_that_settle_reads() {
     let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).expect("schema JSON");
@@ -286,7 +263,6 @@ fn input_budget_bytes_declares_the_unsigned_integer_token_that_settle_reads() {
     }
 }
 
-/// The data step's leading word chooses the answer class core acts on at open (retry, refuse, report).
 #[test]
 fn each_data_step_word_maps_to_its_answer_class() {
     use busbar_plugin_sdk::fail::{failed, refused};
@@ -306,8 +282,6 @@ fn each_data_step_word_maps_to_its_answer_class() {
     }
 }
 
-/// `check` refuses a db_path spelling `open` refuses (README: the plugin refuses `mode=ro`), so validation and boot
-/// agree. `check` needs a host, so this pins the refusal `check` forwards and the source that forwards it.
 #[test]
 fn check_refuses_the_db_path_spellings_open_refuses() {
     for path in [
@@ -342,16 +316,12 @@ fn check_refuses_the_db_path_spellings_open_refuses() {
         check.contains(".check_location()") && !check.contains(".location()"),
         "check validates the spelling, with no file-system access"
     );
-    // A location that cannot be resolved on the validating host is not a check refusal; open reports it.
     let missing = serde_json::json!({ "db_path": "/nonexistent-busbar-dir/x/gov.db" }).to_string();
     let settings = settle(missing.as_bytes()).unwrap().settings;
     assert!(settings.check_location().is_ok());
     assert!(settings.location().is_err(), "open reports it");
 }
 
-/// B1 (STORE-ATOMIC, lane 1A): `open` refuses an input budget below the store's declared `max_out` (the one commit
-/// bound core sizes a commit by, 16 MiB), R_CONFIG naming both numbers. `max_out` itself opens, and so does the
-/// default: no `input_budget_bytes` is no budget (`usize::MAX`), a 1.5.5 bag settles to no budget too.
 #[test]
 fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open() {
     let max_out = crate::engine::OUT_MAX;
@@ -382,10 +352,6 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
     }
 }
 
-/// u1 (designer 1, STORE-ATOMIC-POINTS 21:44): a 1.5.x bag's budget under `max_out` is dropped at settle with its log
-/// line, so an upgraded config always opens. A bag `settle` converts (a key dropped or a busy timeout clamped) is a
-/// 1.5.x bag; its budget at or above `max_out` stays, one under it goes with one line naming the key and both
-/// numbers, and the bag settles to no budget. A current bag's budget under `max_out` is not dropped: `open` refuses it.
 #[test]
 fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens() {
     let settled = settle(br#"{"db_path":"x.db","retired_key":"x","input_budget_bytes":4096}"#)
@@ -411,22 +377,16 @@ fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens(
     );
     let again = settle(settled.canonical.as_deref().expect("converted")).expect("accepted");
     assert_eq!(again.canonical, None, "the settled bag is a fixed point");
-    // A clamped busy timeout makes a 1.5.x bag too; max_out itself stays.
     let clamped = settle(br#"{"busy_timeout_ms":2147483647,"input_budget_bytes":16777215}"#)
         .expect("converts");
     assert_eq!(clamped.budget, usize::MAX);
     let at = settle(br#"{"retired_key":"x","input_budget_bytes":16777216}"#).expect("converts");
     assert_eq!(at.budget, 16777216);
-    // A current bag keeps what it says, and open's floor refuses it.
     let current = settle(br#"{"input_budget_bytes":4096}"#).expect("accepted");
     assert_eq!(current.budget, 4096);
     assert!(budget_floor(current.budget).is_err());
 }
 
-/// s1 (designer 1, STORE-ATOMIC-POINTS 21:44): the schema's minimum for `input_budget_bytes` equals `max_out`, pinned to
-/// the const `open`'s floor reads. It is stated for a current bag (no keys converted or dropped); a 1.5.x bag keeps the
-/// positive minimum, because settle drops its budget under `max_out` and the upgraded bag opens (u1), and core
-/// validates the bag against this schema before `open`.
 #[test]
 fn the_schema_minimum_for_a_current_bag_is_max_out() {
     let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).unwrap();

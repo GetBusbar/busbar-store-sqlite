@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Native SQLite size and rollback boundaries. These tests use SQLite's connection limit and
-//! transaction hooks, never a substituted Store verdict or error-string classifier.
+//! Native SQLite size-limit and rollback boundary tests using connection limits and transaction hooks.
 
 use super::*;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
@@ -112,8 +111,7 @@ fn native_capacity_first_middle_final_effect_restores_all_rows() {
     }
 }
 
-/// Measure the actual complete SQLite record boundary, including its record header and namespace/key.
-/// Every probe is a real native insert in a rolled-back transaction on this connection.
+// Binary-search the exact SQLite record payload boundary (including row header and key) via rolled-back inserts.
 fn largest_value(e: &Engine) -> usize {
     let mut c = e.connection();
     let (mut fits, mut fails) = (0, LENGTH as usize + 1);
@@ -242,8 +240,7 @@ fn native_capacity_drop_cleanup_cannot_replace_failed_explicit_rollback() {
 #[test]
 fn native_capacity_static_statement_toobig_is_not_candidate_capacity() {
     let e = engine();
-    // Warm BEGIN IMMEDIATE, COMMIT, the PUT path and (through a replay, which rolls back) ROLLBACK, so the limit
-    // below fails a statement inside the transaction (the first DELETE's preparation), not BEGIN or the cleanup.
+    // Warm BEGIN/COMMIT/PUT/ROLLBACK so SQLITE_LIMIT_SQL_LENGTH triggers on DELETE prepare inside the tx.
     for _ in 0..2 {
         assert_eq!(
             code(&e, &candidate(1, 1, vec![put(b"small", b"value")])),
@@ -262,8 +259,7 @@ fn native_capacity_static_statement_toobig_is_not_candidate_capacity() {
             .expect_err("native SQL text exceeds the limit");
         assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
     }
-    // DELETE was never prepared: its preparation hits the limit inside the transaction, after the slot and
-    // generation reads. A static statement's TooBig is FAILED, never a COMMITTED capacity answer.
+    // DELETE was never prepared; static statement TooBig must be FAILED, not capacity refusal.
     let delete = candidate(2, 2, vec![Mutation::Delete(NS, b"small".to_vec())]);
     let fail = try_commit(&e, &delete).expect_err("static statement TooBig must fail");
     assert_eq!(fail.status(), busbar_plugin_sdk::types::Status::FAILED);

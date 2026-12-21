@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Rule S10: a plugin's file access is allowed by its DECLARED need. The SQLite store opens its database file, so
-//! both the logic crate and the dropped-in cdylib must declare `needs = ["filesystem"]` under
-//! `[package.metadata.busbar]`.
+//! Verifies both `store-sqlite` and `store-sqlite-plugin` declare `needs = ["filesystem"]`.
 
 use std::path::PathBuf;
 
-/// Strip a `# ...` TOML comment outside double/single quotes on one line.
 fn strip_comment(line: &str) -> &str {
     let mut quote: Option<u8> = None;
     let mut escape = false;
@@ -25,7 +22,6 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// The `needs = [...]` value inside `[package.metadata.busbar]` (single- or multi-line, comments stripped).
 fn needs_array(text: &str) -> Option<String> {
     let mut in_table = false;
     let mut collecting = false;
