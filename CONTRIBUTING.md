@@ -1,7 +1,6 @@
-# Contributing to store-sqlite
+# Contributing to busbar-store-sqlite
 
-Thanks for your interest in improving `store-sqlite`. This document covers how
-to build, test, and submit changes.
+Thanks for your interest in improving `busbar-store-sqlite`.
 
 ## Ground rules
 
@@ -11,49 +10,41 @@ to build, test, and submit changes.
   [Apache-2.0](LICENSE) license.
 - Security issues go through [SECURITY.md](SECURITY.md), **not** public issues.
 
-## Development setup
+## Layout
 
-`store-sqlite` is a Rust `cdylib` plugin. You need a recent stable toolchain
-(`rustup` recommended), and — until [busbarAI](https://github.com/GetBusbar/busbarAI)
-ships publicly — a sibling checkout of it at `../busbarAI`, since this crate's
-`Cargo.toml` points at busbar's crates as local path dependencies. See the
-README's [Dependencies](README.md#dependencies) section for the exact layout;
-CI checks out `GetBusbar/busbar` at the branch named in the reusable
-`plugin-ci.yml` workflow reference in [`ci.yml`](.github/workflows/ci.yml).
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `store-sqlite/` holds the plugin's logic and `store-sqlite-plugin/` is the thin `cdylib` that packages it as a droppable `kind: store` plugin. The `busbar-plugin-sdk` crate (the only busbar dependency; conformance cases are data in `testing/conformance/cases.toml`)
+is a git dependency named by the tag in `.busbar-ref` (`engine-green`, the permanent plugin pin); `Cargo.lock` records the
+exact commit, and `--locked` builds hold it. The CI, release, dependency and lint configuration
+are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
+`template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
+and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
+at the dependency-table provenance revisions recorded in `Cargo.toml`); change them
+there, not here. Those revisions may differ from the SDK commit in `Cargo.lock`.
 
-```bash
-cargo build --release                       # cdylib
-cargo test                                   # unit tests + the e2e dlopen/on-disk test
-cargo clippy --all-targets -- -D warnings    # lints must be clean
-cargo fmt --all -- --check                   # format before committing
-```
+## This repo tests itself against busbar
+
+Internal CI resolves the tag in `.busbar-ref` to one commit per pipeline and tests against it. It runs formatting,
+strict Clippy, dependency checks and this repository's Rust tests (`cargo test --locked`). Loader
+conformance cases in `testing/conformance/cases.toml` run separately in CI against the `cdylib`
+built with `--features dropped-in`.
+
+Keep product assertions in this repository and retain negative cases that distinguish a refused
+input or failed operation from success. There is no shared kind script or generated host adapter.
+Configure any real service backends and existing test-only features in this repository's registry
+entry; test-image features do not change production builds.
+
+The plugin keeps its own `Cargo.lock`. Heal seeds its resolution from busbar's lock at the pin;
+this does not make the two complete dependency graphs or every resolved version identical.
 
 ## Before you open a pull request
 
-1. **`cargo fmt --all`** — code must be rustfmt-clean.
-2. **`cargo clippy --all-targets -- -D warnings`** — no warnings.
-3. **`cargo build && cargo test`** — green, including the end-to-end `dlopen`
-   test in `tests/e2e.rs` (see the README's [Tests](README.md#tests) section).
-4. Add or update tests for any behavior change.
-5. Update documentation (`README.md`, doc comments) when you change behavior or config.
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --locked -p busbar-store-sqlite-plugin --lib --features dropped-in
+cargo test --release --workspace --locked
+```
 
-## Architecture
-
-This repo is deliberately a thin adapter (`src/lib.rs`): it turns the engine's
-JSON `open` config into a `SqliteStore` and hands the trait object to
-[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbarAI/tree/main/crates/plugin-sdk),
-which emits the C ABI symbols the loader resolves. The actual schema and
-persistence logic lives in the `busbar-store-sqlite` library crate this plugin
-wraps, in the `busbarAI` monorepo — most substantive changes belong there, not
-here.
-
-## Commit & PR conventions
-
-- Keep commits focused; squash noisy WIP commits before opening the PR.
-- Write a clear PR description: what changed, why, and how it was verified.
-- Reference any related issue.
-- Stage files by name; avoid sweeping `git add -A` that pulls in unrelated changes.
-
-## Questions
-
-Open a discussion or issue. We're happy to help you get oriented.
+See the README's Building & Testing section for the full local test commands. Add or update
+tests for any behavior change, and update the README when you change behavior or
+config. Keep commits focused and describe what changed, why, and how it was verified.
