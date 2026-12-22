@@ -32,18 +32,39 @@ enum Tok {
     Open,
     Close,
     Comma,
+    Star,
+    Bang,
 }
 
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
     for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
+        if toks[i].1 != Tok::Word(ROOT.into()) {
+            continue;
+        }
+        if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        } else if renamed(&toks, i) {
+            found.push((toks[i].0, format!("{ROOT} as _")));
         }
     }
     found
+}
+
+/// Whether the name at `at` is followed by `as <name>`.
+fn renamed(toks: &[(usize, Tok)], at: usize) -> bool {
+    matches!(toks.get(at + 1), Some((_, Tok::Word(w))) if w == "as")
+}
+
+/// Whether an import that ends at `path` (below the root) binds a name whose later use the scan cannot follow:
+/// the root under another name, or a module that holds a wire item of `PAIRS`.
+fn hides(path: &[String], renamed: bool) -> bool {
+    match path {
+        [] => renamed,
+        [module] => PAIRS.iter().any(|(m, _)| m == module),
+        _ => false,
+    }
 }
 
 fn walk_tree(
@@ -58,13 +79,27 @@ fn walk_tree(
             if banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
             }
-            let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
-                walk_tree(toks, at + 2, prefix, found)
-            } else {
-                at + 1
+            let end = match toks.get(at + 1) {
+                Some((_, Tok::Path)) => walk_tree(toks, at + 2, prefix, found),
+                // A macro call names no module.
+                Some((_, Tok::Bang)) => at + 2,
+                _ => {
+                    let renamed = renamed(toks, at);
+                    let bound = prefix.len() - usize::from(seg == "self");
+                    if hides(&prefix[1..bound], renamed) {
+                        found.push((*line, prefix.join("::")));
+                    }
+                    at + if renamed { 3 } else { 1 }
+                }
             };
             prefix.pop();
             end
+        }
+        Some((line, Tok::Star)) => {
+            if hides(&prefix[1..], true) {
+                found.push((*line, format!("{}::*", prefix.join("::"))));
+            }
+            at + 1
         }
         Some((_, Tok::Open)) => {
             let mut i = at + 1;
@@ -113,6 +148,8 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('{', _, _) => out.push((line, Tok::Open)),
             ('}', _, _) => out.push((line, Tok::Close)),
             (',', _, _) => out.push((line, Tok::Comma)),
+            ('*', _, _) => out.push((line, Tok::Star)),
+            ('!', _, _) => out.push((line, Tok::Bang)),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
@@ -123,9 +160,17 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                     while chars.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if chars.next_if_eq(&'"').is_some() {
+                        skip_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
+                    // `r#name` is the identifier `name`.
+                    if word == "r" && hashes == 1 {
+                        word.clear();
+                        while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
+                            word.push(c);
+                        }
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }

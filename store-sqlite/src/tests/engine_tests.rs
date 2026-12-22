@@ -451,7 +451,16 @@ fn a_recorded_conflict_and_a_recorded_time_guard_failure_replay_as_they_were() {
     let mut conflict = candidate(1, 1, vec![put(b"k", b"v")]);
     conflict.predicates = vec![exact(b"k", b"never")];
     assert_eq!(code(&e, &conflict), wire::COMMIT_CONDITION_CONFLICT);
-    assert_eq!(code(&e, &conflict), wire::COMMIT_CONDITION_CONFLICT);
+    // The predicate holds from here on, so only the recorded verdict still answers a conflict.
+    let mut enable = candidate(4, 1, vec![put(b"k", b"never")]);
+    enable.slot = 3;
+    assert_eq!(code(&e, &enable), wire::COMMIT_APPLIED);
+    assert_eq!(
+        code(&e, &conflict),
+        wire::COMMIT_CONDITION_CONFLICT,
+        "replayed, not re-evaluated"
+    );
+    assert_eq!(get(&e, b"k"), Some(b"never".to_vec()));
 
     let before = |n: u64| wire::TimeGuard {
         flags: wire::TIME_BEFORE,
@@ -469,10 +478,20 @@ fn a_recorded_conflict_and_a_recorded_time_guard_failure_replay_as_they_were() {
     late.guard = before(1);
     let failed = commit(&e, &late);
     assert_eq!(failed.code, wire::COMMIT_TIME_GUARD_FAILED);
+    // Backdate the recorded slot timestamp so replay proves it returns the stored time rather than now.
+    let recorded = failed.observed_at.saturating_sub(1_000);
+    let backdated = e
+        .connection()
+        .execute(
+            "UPDATE slots SET observed = ?1 WHERE slot = 2",
+            [recorded as i64],
+        )
+        .unwrap();
+    assert_eq!(backdated, 1, "the failed guard is recorded");
     let replay = commit(&e, &late);
     assert_eq!(
         (replay.code, replay.observed_at),
-        (wire::COMMIT_TIME_GUARD_FAILED, failed.observed_at)
+        (wire::COMMIT_TIME_GUARD_FAILED, recorded)
     );
     assert_eq!(
         get(&e, b"k"),
@@ -695,6 +714,8 @@ fn a_slot_namespace_delete_range_closes_exactly_that_writers_slot_rows() {
     let a = candidate(1, 1, vec![put(b"a", b"1")]);
     let mut b = candidate(2, 1, vec![put(b"b", b"2")]);
     b.writer = other_writer;
+    // `b` exists after the first commit, so only a kept slot row answers APPLIED again.
+    b.predicates = vec![absent(b"b")];
     assert_eq!(code(&e, &a), wire::COMMIT_APPLIED);
     let first_b = commit(&e, &b);
     assert_eq!(first_b.code, wire::COMMIT_APPLIED);
@@ -1172,7 +1193,9 @@ fn a_reopened_file_keeps_its_identity_its_records_and_its_slot_rows() {
     let settings = scratch.settings();
     let opened = {
         let e = Engine::open(&settings, usize::MAX, &mut identities()).expect("creates");
-        let c = candidate(1, 1, vec![put(b"k", b"v")]);
+        let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
+        // `k` exists after the first commit, so only a kept slot row answers APPLIED again.
+        c.predicates = vec![absent(b"k")];
         let done = commit(&e, &c);
         assert_eq!(done.code, wire::COMMIT_APPLIED);
         (e.info_rec(), c, done.observed_at)
