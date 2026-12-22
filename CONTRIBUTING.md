@@ -13,16 +13,17 @@ Thanks for your interest in improving `busbar-store-sqlite`.
 ## Layout
 
 Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `store-sqlite/` holds the plugin's logic and `store-sqlite-plugin/` is the thin `cdylib` that packages it as a droppable `kind: store` plugin. The `busbar-plugin-sdk` crate (the only busbar dependency; conformance cases are data in `testing/conformance/cases.toml`)
-are git dependencies pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
+is a git dependency named by the tag in `.busbar-ref` (`engine-green`, the permanent plugin pin); `Cargo.lock` records the
+exact commit, and `--locked` builds hold it. The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
 and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
 at the dependency-table provenance revisions recorded in `Cargo.toml`); change them
-there, not here. Those revisions may differ from the SDK pin in `.busbar-ref`.
+there, not here. Those revisions may differ from the SDK commit in `Cargo.lock`.
 
 ## This repo tests itself against busbar
 
-Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
+Internal CI resolves the tag in `.busbar-ref` to one commit per pipeline and tests against it. It runs formatting,
 strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
 actual linked door and the freshly built library through the public plugin loader. CI exports the
 absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.

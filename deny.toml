@@ -47,13 +47,13 @@ allow-wildcard-paths = true
 # version outside the line(s) busbar's own Cargo.lock resolves it to, at the pin. A range a
 # [bans].deny row already bans is listed once, as that row.
 deny = [
-    # ONE Ed25519 = ed25519-dalek 2 (ARCHITECT ruling 2026-10-02; mirrors busbar deny.toml): no older
+    # ONE Ed25519 = ed25519-dalek 3 (ARCHITECT ruling 2026-10-02; mirrors busbar deny.toml): no older
     # dalek and no other Ed25519 implementation may enter a plugin's closure.
-    { crate = "ed25519-dalek@1", reason = "ONE Ed25519: ed25519-dalek 2" },
-    { crate = "ed25519-dalek@0", reason = "ONE Ed25519: ed25519-dalek 2" },
-    { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
-    { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
-    { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
+    { crate = "ed25519-dalek@1", reason = "ONE Ed25519: ed25519-dalek 3" },
+    { crate = "ed25519-dalek@0", reason = "ONE Ed25519: ed25519-dalek 3" },
+    { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 3" },
+    { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 3" },
+    { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 3" },
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi"], reason = "dynamic libraries load only through busbar-ffi's door to an image (feature loader), the one unsafe crate, driven by busbar-plugin-loader's stage" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -88,8 +88,8 @@ deny = [
     { crate = "crc32fast:>=2.0.0", reason = "busbar resolves crc32fast to 1.5.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "criterion:<0.7.0", reason = "busbar resolves criterion to 0.7.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "criterion:>=0.8.0", reason = "busbar resolves criterion to 0.7.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
-    { crate = "dimpl:<0.7.0", reason = "busbar resolves dimpl to 0.7.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
-    { crate = "dimpl:>=0.8.0", reason = "busbar resolves dimpl to 0.7.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "dimpl:<0.9.0", reason = "busbar resolves dimpl to 0.9.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "dimpl:>=0.10.0", reason = "busbar resolves dimpl to 0.9.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "ed25519-dalek:<3.0.0", reason = "busbar resolves ed25519-dalek to 3.0.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "ed25519-dalek:>=4.0.0", reason = "busbar resolves ed25519-dalek to 3.0.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "flate2:<1.0.0", reason = "busbar resolves flate2 to 1.1.10; a plugin may not pull a second version (OWNER 2026-10-02)" },

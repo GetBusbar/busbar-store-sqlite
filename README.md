@@ -17,7 +17,7 @@ This plugin stores the records that Busbar core commits through the store kind. 
 - **Durability:** a file-backed database is durable on the local node. The plugin declares `DUR_LOCAL` statically in its ABI info response. That value is also reported for `:memory:` databases, which are **not** durable (see [Configuration](#configuration-busbar-160)).
 - **Clock:** SQLite uses the local host clock. Sharing one database file across hosts with independent clocks is unsupported.
 - **Execution model:** the store declares `F_BLOCKING_FILE`, so core runs every entry on its store lane. The store never needs the host for I/O.
-- **Declared needs:** `filesystem`, because the store opens the SQLite database file. See [`store-sqlite/declares.json`](store-sqlite/declares.json).
+- **Declared needs:** `filesystem`, because the store opens the SQLite database file. Declared under `[package.metadata.busbar]` in [`store-sqlite/Cargo.toml`](store-sqlite/Cargo.toml) and [`store-sqlite-plugin/Cargo.toml`](store-sqlite-plugin/Cargo.toml).
 - **Exports:** the logic crate exports `PLUGIN` (from `plugin!`) and no symbol. The thin `busbar-store-sqlite-plugin` cdylib exports that same header as its one symbol, `busbar_plugin` (`export!`), and only when built with the `dropped-in` feature. Both crates forbid `unsafe` code.
 - **Migration on open:** `open` converts a Busbar 1.5.5 database in place. There is no separate migrate step (see [Upgrading from 1.5.5](#upgrading-from-155)).
 
@@ -108,16 +108,16 @@ The workspace has two crates:
 
 ```sh
 # Drop-in library: target/release/libbusbar_store_sqlite_plugin.{so,dylib}
-cargo build --release -p busbar-store-sqlite-plugin --lib --features dropped-in
+cargo build --release --locked -p busbar-store-sqlite-plugin --lib --features dropped-in
 
 # Native primitive regressions, crash-cut atomicity, 1.5.5 migration and
 # historical-reader tests, settings validation, wire golden
-cargo test
+cargo test --locked
 
 # Hot-path allocation checks (SDK allocation watch, test-only feature)
-cargo test -p busbar-store-sqlite --features test-alloc
+cargo test --locked -p busbar-store-sqlite --features test-alloc
 
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 

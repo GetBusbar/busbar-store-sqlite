@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# The engine SDK is ONE crate, busbar-plugin-sdk, named by git rev (the tag sdk-v1.6.0-rc.2 later, same commit).
+# The engine SDK is ONE crate, busbar-plugin-sdk, named by the engine tag `engine-green`, the permanent plugin
+# pin. The tag moves: Cargo.lock records the exact commit, `--locked` holds it, and a regenerated lock follows the tag.
 # Everything in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: store` plugin
 # (crate `busbar-store-sqlite-plugin`). Its only busbar dependency is busbar-plugin-sdk;
 # there is no busbar dev-dependency (conformance runs in CI from testing/conformance/cases.toml). The git dependency on
-# GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
+# GetBusbar/busbar names the tag in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
 # `[workspace.dependencies]` (third-party rows) at busbar 767e236d8b98e04805366b11dac31446d7723dba, followed by the plugin-only rows
@@ -16,7 +17,7 @@
 # `deps.toml` row in busbar first. Heal seeds resolution from busbar's lock at the pin; this
 # plugin retains its own Cargo.lock and CI checks its pinned core revision and dependency policy.
 # These table-source revisions record generated dependency provenance independently of the
-# runtime SDK revision in `.busbar-ref`; repinning the SDK does not regenerate these tables.
+# runtime SDK revision in `Cargo.lock`; repinning the SDK does not regenerate these tables.
 [workspace]
 resolver = "2"
 members = [
@@ -62,7 +63,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "4c14fdd616a597cfb607fb93d5a5214b32b0583c", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "78b746973103cad7b7053e82772a7e88e3cc7776", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
