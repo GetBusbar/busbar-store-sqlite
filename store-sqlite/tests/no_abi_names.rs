@@ -198,3 +198,49 @@ fn the_source_names_no_sdk_wire_path() {
         found.join("\n")
     );
 }
+
+#[test]
+fn an_import_that_hides_the_root_or_a_wire_module_is_reported() {
+    let missed: Vec<&str> = [
+        "use busbar_plugin_sdk as sdk; type T = sdk::records::Rec;",
+        "extern crate busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::*;",
+        "use busbar_plugin_sdk::{fail::Fail, *};",
+        "use busbar_plugin_sdk::host; type T = host::HostFns;",
+        "use busbar_plugin_sdk::host as h;",
+        "use busbar_plugin_sdk::{fail::Fail, host};",
+        "use busbar_plugin_sdk::host::{self};",
+        "use busbar_plugin_sdk::host::{self as h, level};",
+        "use busbar_plugin_sdk::host::*;",
+    ]
+    .into_iter()
+    .filter(|src| scan(src).is_empty())
+    .collect();
+    assert!(missed.is_empty(), "not reported: {missed:#?}");
+
+    for allowed in [
+        "use busbar_plugin_sdk::host::{level, HostExt};",
+        "use busbar_plugin_sdk::store::IMPORT_NS;",
+        "use busbar_plugin_sdk::typed::store as wire;",
+        "use busbar_plugin_sdk::typed::store::{self as wire, room, Bad};",
+        "use busbar_plugin_sdk::{fail::Fail as wire, secure::SecureVec};",
+        "busbar_plugin_sdk::export!(busbar_store_sqlite::PLUGIN);",
+    ] {
+        assert!(scan(allowed).is_empty(), "reported: {allowed}");
+    }
+}
+
+#[test]
+fn a_raw_identifier_does_not_hide_the_code_after_it() {
+    let lines = |src: &str| -> Vec<usize> { scan(src).into_iter().map(|(line, _)| line).collect() };
+    assert_eq!(
+        lines("fn f(r#type: u8) {}\nuse busbar_plugin_sdk::records::Rec;"),
+        [2]
+    );
+    assert_eq!(lines("use busbar_plugin_sdk::r#records::Rec;"), [1]);
+    assert_eq!(
+        lines("const S: &str = r#\"busbar_plugin_sdk::records\"#;\nuse busbar_plugin_sdk::records::Rec;"),
+        [2]
+    );
+}
