@@ -1818,6 +1818,79 @@ fn test_cold_chain(prev: &[u8; 32], key: &[u8], value: &[u8]) -> Result<[u8; 32]
     Ok(out)
 }
 
+std::thread_local! {
+    static HASHED: std::cell::RefCell<Vec<(u32, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[test]
+fn the_migration_chain_hashes_the_previous_value_then_each_length_prefixed_part() {
+    use busbar_plugin_sdk::host::{
+        alg, crypto_status, CryptoReq, CryptoRet, Ctx, Host, HostFns, RawLent,
+    };
+
+    extern "C" fn record<'e>(_ctx: Ctx<'e>, req: &CryptoReq<'_>) -> CryptoRet<'e> {
+        HASHED.with_borrow_mut(|seen| seen.push((req.alg, req.data.get().to_vec())));
+        CryptoRet {
+            status: crypto_status::OK,
+            _r: 0,
+            out: RawLent::EMPTY,
+        }
+    }
+
+    let host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: Some(record),
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    // The recorder answers no digest, so the call fails; what it was asked to hash is the subject.
+    assert!(crate::cold::chain(&host, &[0xAB; 32], b"key", b"value").is_err());
+    let mut expected = vec![0xAB; 32];
+    expected.extend(3u64.to_le_bytes());
+    expected.extend(b"key");
+    expected.extend(5u64.to_le_bytes());
+    expected.extend(b"value");
+    assert_eq!(HASHED.take(), [(alg::SHA256, expected)]);
+}
+
+/// `native-1.6.0.db` holds this build's on-disk format as released. Every other native file a test opens was made by
+/// the same build, so only this one fails when `DDL` or `physical_format/` changes under the files already out there.
+#[test]
+fn a_released_native_file_opens_with_its_identity_records_and_slots() {
+    let path = crate::migrate_tests::scratch("native-1.6.0.db");
+    chmod_0600(&path);
+    let settings = settle(
+        serde_json::json!({ "db_path": path.as_ref() })
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("settings")
+    .settings;
+    let mut never =
+        || -> Result<[u8; 16], String> { panic!("a released file keeps its persisted identities") };
+    let e = Engine::open(&settings, usize::MAX, &mut never)
+        .unwrap_or_else(|fail| panic!("a released 1.6.0 file must open: {fail:?}"));
+    let info = e.info_rec();
+    assert_eq!(
+        (info.dataset, info.atomic_domain, info.clock_authority),
+        (DATASET, ATOMIC, AUTHORITY)
+    );
+    assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+    // Its slot row records sequence 2.
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"k", b"other")])),
+        wire::COMMIT_STALE
+    );
+}
+
 #[test]
 fn identity_draw_retries_zero_but_fails_if_the_source_stays_zero() {
     let mut draws = [[0; 16], DATASET].into_iter();
@@ -2080,7 +2153,7 @@ fn nonzero_empty_catalog_fresh_init_and_corrupt_meta_invariants() {
     assert_eq!(get(&e, b"fresh"), Some(b"1".to_vec()));
     drop(e);
 
-    let cases: [(&str, &str); 6] = [
+    let cases: [(&str, &str); 9] = [
         (
             "zero-id",
             "UPDATE meta SET value = zeroblob(16) WHERE key = 'dataset'",
@@ -2098,6 +2171,19 @@ fn nonzero_empty_catalog_fresh_init_and_corrupt_meta_invariants() {
         (
             "physical-format-zero",
             "UPDATE meta SET value = x'00000000' WHERE key = 'physical_format'",
+        ),
+        (
+            "dropped-barrier-trigger",
+            "DROP TRIGGER \"__busbar_freeze_delete_store_revision\"",
+        ),
+        (
+            "recreated-table",
+            "DROP TABLE slots; CREATE TABLE slots(writer BLOB, slot INTEGER, seq INTEGER, fp BLOB, \
+             verdict INTEGER, observed INTEGER, PRIMARY KEY(writer, slot))",
+        ),
+        (
+            "extra-trigger",
+            "CREATE TRIGGER extra AFTER INSERT ON records BEGIN SELECT 1; END",
         ),
     ];
     for (label, sql) in cases {

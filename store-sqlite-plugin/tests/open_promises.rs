@@ -25,6 +25,7 @@ std::thread_local! {
     static DRAWS: Cell<u8> = const { Cell::new(0) };
     static DIGESTS: Cell<bool> = const { Cell::new(true) };
     static ADMITS: Cell<bool> = const { Cell::new(true) };
+    static ASKED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     static LOGGED: RefCell<Vec<(u32, String)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -59,7 +60,10 @@ extern "C" fn log(_: Ctx<'_>, level: u32, _: u32, line: Str<'_>) {
     LOGGED.with_borrow_mut(|lines| lines.push((level, line.get().to_owned())));
 }
 
-extern "C" fn service(_: Ctx<'_>, id: u64, _: &Call<'_>, _: &mut RawOut) -> Status {
+extern "C" fn service(_: Ctx<'_>, id: u64, call: &Call<'_>, _: &mut RawOut) -> Status {
+    if id == wire::SERVICE_MIGRATE_ADMIT {
+        ASKED.with_borrow_mut(|asked| asked.push(call.head().to_vec()));
+    }
     match id {
         wire::SERVICE_MIGRATE_ADMIT if ADMITS.get() => Status::OK,
         wire::SERVICE_MIGRATE_ADMIT => Status::REFUSED,
@@ -227,4 +231,43 @@ fn a_self_fenced_commit_asks_the_host_for_no_digest() {
         Status::FAILED,
         "a slotted commit records its fingerprint, so it needs the digest"
     );
+}
+
+#[test]
+fn a_file_the_host_does_not_admit_is_refused_and_left_as_it_was() {
+    let dir = Dir::new("refused");
+    let (path, settings) = dir.legacy();
+    let before = std::fs::read(&path).unwrap();
+    ADMITS.set(false);
+    let (status, store) = open(&settings);
+    assert_eq!(status, Status::REFUSED);
+    assert!(store.0.is_none());
+    assert_eq!(
+        ASKED.take(),
+        [1u64.to_le_bytes().to_vec()],
+        "asked once, for the file's one recoverable credential"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+}
+
+#[test]
+fn open_warns_of_a_memory_store_and_of_each_dropped_setting() {
+    let dir = Dir::new("warns");
+    let path = dir.0.join("quiet.db");
+    let (status, store) = open(&format!(
+        r#"{{"db_path":{:?}}}"#,
+        path.to_str().expect("UTF-8")
+    ));
+    assert_eq!(status, Status::OK);
+    let lines = LOGGED.take();
+    assert!(
+        lines.is_empty(),
+        "a new file store warns of nothing: {lines:?}"
+    );
+    drop(store);
+
+    let (status, _store) = open(r#"{"db_path":":memory:","dbpath":"typo.db"}"#);
+    assert_eq!(status, Status::OK);
+    assert!(warned("in memory"), "the store says it is not durable");
+    assert!(warned("dbpath"), "a mistyped setting is named");
 }

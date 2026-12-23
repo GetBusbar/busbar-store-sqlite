@@ -55,7 +55,7 @@ impl Engine {
             }
             plumbing::PrepareErr::Commit(plumbing::CommitErr::Refused) => Bad::Slot.fail(),
         })?;
-        let done = self.commit_candidate(&c, fp)?;
+        let done = self.commit_candidate(&c, Some(fp))?;
         out.put_pod(wire::tag::COMMITTED, &done).expect("room");
         Ok(())
     }

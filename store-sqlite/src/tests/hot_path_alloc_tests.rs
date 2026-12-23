@@ -5,6 +5,7 @@
 //! Pre-warms sinks and statement caches; rusqlite still allocates one `Arc<str>` per `prepare_cached` lookup.
 
 use super::*;
+use crate::engine::SCAN_FROM;
 use busbar_plugin_sdk::ffi::test_watch::Watch;
 use busbar_plugin_sdk::typed::store::plumbing as slot;
 use busbar_plugin_sdk::typed::store::{Read, Rows, Scan, Values};
@@ -94,7 +95,7 @@ fn commit_calls(e: &Engine, c: &Candidate) -> usize {
         panic!("candidate");
     };
     let total = heap_calls(|| {
-        let done = e.commit_candidate(&decoded, fp).expect("commit");
+        let done = e.commit_candidate(&decoded, Some(fp)).expect("commit");
         assert_eq!(done.code, wire::COMMIT_APPLIED);
     });
     let sdk = heap_calls(|| {
@@ -155,6 +156,20 @@ fn a_commit_prepares_each_statement_once_and_stages_no_generations_on_the_heap()
         one, many,
         "a commit takes each statement from the cache once and reuses its generation buffer"
     );
+
+    // Both commits above advance one generation, so a buffer made afresh for it would cost both the same. This one
+    // advances none: the PUT adds its own statement lookup and nothing for the generation.
+    let mut fence_only = candidate(1, 4, vec![]);
+    fence_only.fences = vec![absent(&[b'f', 0])];
+    let without = commit_calls(&e, &fence_only);
+    let c = e.connection();
+    drop(c.prepare_cached(SCAN_FROM).expect("caches a statement"));
+    let lookup = heap_calls(|| drop(c.prepare_cached(SCAN_FROM).expect("a cached statement")));
+    assert_eq!(
+        one,
+        without + lookup,
+        "an advanced generation is staged in the engine's reused buffer"
+    );
 }
 
 #[test]
@@ -179,8 +194,9 @@ fn a_long_range_prefix_bound_is_no_fresh_buffer() {
     let e = engine();
     let range = |seq, len| candidate(1, seq, vec![Mutation::Range(NS, vec![b'p'; len], 175)]);
     assert_eq!(code(&e, &range(1, 140)), wire::COMMIT_APPLIED);
-    let calls = commit_calls(&e, &range(2, 70));
-    println!("long-prefix range commit heap calls beyond the SDK decode: {calls}");
+    // 32 bytes fit the stack bound and 140 do not, so only the long prefix could need a heap buffer.
+    let calls = commit_calls(&e, &range(2, 32));
+    println!("short-prefix range commit heap calls beyond the SDK decode: {calls}");
     assert_eq!(
         calls,
         commit_calls(&e, &range(3, 140)),

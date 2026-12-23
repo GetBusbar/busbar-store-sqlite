@@ -144,11 +144,6 @@ fn memory_spellings_are_in_process_and_non_durable_and_info_still_declares_dur_l
         !std::path::Path::new("busbar-oss-memory").exists(),
         "mode=memory names no file on disk"
     );
-    let door = include_str!("../door.rs");
-    assert!(door.contains("if engine.memory {"));
-    assert!(
-        door.contains("SQLite store is in memory: all data will be lost when this process stops")
-    );
 }
 
 #[test]
