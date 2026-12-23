@@ -19,6 +19,11 @@ impl Settings {
                 crate::schema::Error::Unsupported => {
                     config("db_path names an unsupported SQLite location".into())
                 }
+                crate::schema::Error::HardLinked => config(
+                    "db_path names a database file that has more than one hard link, so another name could open it \
+                     without its WAL file: remove the other links, or name a copy of the file"
+                        .into(),
+                ),
                 crate::schema::Error::Unavailable(detail) | crate::schema::Error::Busy(detail) => {
                     Fail::failed_because(
                         busbar_plugin_sdk::fail::failed::F_UNAVAILABLE,
@@ -75,7 +80,11 @@ fn config(text: String) -> Fail {
 // Check raw token sign because `arbitrary_precision` parses `-0` as integer 0, whereas 1.5.5 treated it as float.
 fn whole(token: &serde_json::value::RawValue, value: &serde_json::Value) -> Option<u64> {
     match value {
-        serde_json::Value::Number(n) if !token.get().starts_with('-') => n.as_u64(),
+        serde_json::Value::Number(n) if !token.get().starts_with('-') => n.as_u64().or_else(|| {
+            // Digits alone that do not fit are a whole number above every bound.
+            let digits = token.get().bytes().all(|b| b.is_ascii_digit());
+            digits.then_some(u64::MAX)
+        }),
         _ => None,
     }
 }

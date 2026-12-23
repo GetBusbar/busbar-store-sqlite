@@ -6,6 +6,7 @@
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{level, HostExt};
+use busbar_plugin_sdk::typed::store::plumbing::CommitSlot;
 use busbar_plugin_sdk::typed::store::{
     migrate_admit, ClockRec, CommitReq, Committed, InfoRec, ReadReq, Rows, ScanReq, Store, Values,
     DUR_LOCAL, M_CLOCK, M_COMMIT, M_READ, M_SCAN,
@@ -46,7 +47,7 @@ pub(crate) fn fail_of(text: String) -> Fail {
     }
 }
 
-// Mode check must precede migration so a group/world-accessible 1.5.5 file is refused before any write.
+// The data step also makes an existing file private, so it precedes the engine, which refuses a loose one.
 pub(crate) fn open_store(
     settings: &Settings,
     budget: usize,
@@ -54,7 +55,6 @@ pub(crate) fn open_store(
     env: &mut Env<'_>,
     hooks: &Hooks<'_>,
 ) -> Result<Engine, Fail> {
-    crate::engine::check_existing_private(location)?;
     migrate::run_location(location, env, hooks).map_err(fail_of)?;
     Engine::open_location(settings, budget, &mut *env.mint, location)
 }
@@ -106,6 +106,7 @@ impl Plugin for SqliteStore {
         let mut mint = || entropy(|| cold::random16(h));
         let mut chain =
             |prev: &[u8; 32], key: &[u8], value: &[u8]| cold::chain(h, prev, key, value);
+        let warn = |line: &str| h.log(level::WARN, line);
         let location = settings.location()?;
         let engine = open_store(
             &settings,
@@ -116,7 +117,10 @@ impl Plugin for SqliteStore {
                 mint: &mut mint,
                 chain: &mut chain,
             },
-            &Hooks::for_open(settings.busy_timeout_ms),
+            &Hooks {
+                warn: &warn,
+                ..Hooks::for_open(settings.busy_timeout_ms)
+            },
         )?;
         if engine.memory {
             h.log(
@@ -187,9 +191,15 @@ impl Store for SqliteStore {
 
     async fn commit(&self, _cx: Ctx<'static>, c: CommitReq) -> Result<Committed, Fail> {
         let engine = self.engine()?;
-        // Fingerprint hashes raw request bytes so identical retries match their recorded slot verdict.
-        let fp = c.fingerprint()?;
-        c.with(|commit| engine.commit_candidate(commit, fp))
+        c.with(|commit| {
+            // Fingerprint hashes raw request bytes so identical retries match their recorded slot verdict; a
+            // self-fenced commit has no slot row to record it in. Hash before the engine takes its connection.
+            let fp = match commit.head.slot {
+                CommitSlot::Slotted { .. } => Some(c.fingerprint()?),
+                CommitSlot::SelfFenced => None,
+            };
+            engine.commit_candidate(commit, fp)
+        })
     }
 
     async fn clock(&self, _cx: Ctx<'static>, dataset: [u8; 16]) -> Result<ClockRec, Fail> {

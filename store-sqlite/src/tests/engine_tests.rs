@@ -1818,6 +1818,79 @@ fn test_cold_chain(prev: &[u8; 32], key: &[u8], value: &[u8]) -> Result<[u8; 32]
     Ok(out)
 }
 
+std::thread_local! {
+    static HASHED: std::cell::RefCell<Vec<(u32, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[test]
+fn the_migration_chain_hashes_the_previous_value_then_each_length_prefixed_part() {
+    use busbar_plugin_sdk::host::{
+        alg, crypto_status, CryptoReq, CryptoRet, Ctx, Host, HostFns, RawLent,
+    };
+
+    extern "C" fn record<'e>(_ctx: Ctx<'e>, req: &CryptoReq<'_>) -> CryptoRet<'e> {
+        HASHED.with_borrow_mut(|seen| seen.push((req.alg, req.data.get().to_vec())));
+        CryptoRet {
+            status: crypto_status::OK,
+            _r: 0,
+            out: RawLent::EMPTY,
+        }
+    }
+
+    let host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: Some(record),
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    // The recorder answers no digest, so the call fails; what it was asked to hash is the subject.
+    assert!(crate::cold::chain(&host, &[0xAB; 32], b"key", b"value").is_err());
+    let mut expected = vec![0xAB; 32];
+    expected.extend(3u64.to_le_bytes());
+    expected.extend(b"key");
+    expected.extend(5u64.to_le_bytes());
+    expected.extend(b"value");
+    assert_eq!(HASHED.take(), [(alg::SHA256, expected)]);
+}
+
+/// `native-1.6.0.db` holds this build's on-disk format as released. Every other native file a test opens was made by
+/// the same build, so only this one fails when `DDL` or `physical_format/` changes under the files already out there.
+#[test]
+fn a_released_native_file_opens_with_its_identity_records_and_slots() {
+    let path = crate::migrate_tests::scratch("native-1.6.0.db");
+    chmod_0600(&path);
+    let settings = settle(
+        serde_json::json!({ "db_path": path.as_ref() })
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("settings")
+    .settings;
+    let mut never =
+        || -> Result<[u8; 16], String> { panic!("a released file keeps its persisted identities") };
+    let e = Engine::open(&settings, usize::MAX, &mut never)
+        .unwrap_or_else(|fail| panic!("a released 1.6.0 file must open: {fail:?}"));
+    let info = e.info_rec();
+    assert_eq!(
+        (info.dataset, info.atomic_domain, info.clock_authority),
+        (DATASET, ATOMIC, AUTHORITY)
+    );
+    assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+    // Its slot row records sequence 2.
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"k", b"other")])),
+        wire::COMMIT_STALE
+    );
+}
+
 #[test]
 fn identity_draw_retries_zero_but_fails_if_the_source_stays_zero() {
     let mut draws = [[0; 16], DATASET].into_iter();
@@ -1953,59 +2026,24 @@ fn end_to_end_migration_cold_chain_and_open_location_handoff() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_group_or_world_accessible_155_file_is_refused_before_the_data_step_writes() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
-    let settings = settle(
-        serde_json::json!({ "db_path": path.as_ref() })
+fn settings_at(path: &std::path::Path) -> Settings {
+    settle(
+        serde_json::json!({ "db_path": path })
             .to_string()
             .as_bytes(),
     )
     .expect("settings")
-    .settings;
-    let location = match settings.location() {
-        Ok(loc) => loc,
-        Err(fail) => panic!("location failed: {fail:?}"),
-    };
-    let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| test_cold_chain(prev, key, value);
+    .settings
+}
 
-    for mode in [0o644, 0o640, 0o604] {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let mut asked = 0;
-        let mut gate = |_: u64| -> Result<(), String> {
-            asked += 1;
-            Ok(())
-        };
-        let mut mint = identities();
-        let fail = crate::door::open_store(
-            &settings,
-            usize::MAX,
-            &location,
-            &mut crate::migrate::Env {
-                gate: &mut gate,
-                mint: &mut mint,
-                chain: &mut chain,
-            },
-            &crate::migrate_tests::quick(),
-        )
-        .err()
-        .unwrap_or_else(|| panic!("mode {mode:o} must be refused"));
-        assert_eq!(fail.code(), refused::R_CONFIG, "mode {mode:o}");
-        assert_eq!(asked, 0, "mode {mode:o}: the gate is never asked");
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            before,
-            "mode {mode:o}: nothing written"
-        );
-    }
-
-    chmod_0600(&path);
+/// Opens through the door's `open_store` (the data step, then the engine), as the plugin does.
+#[cfg(unix)]
+fn open_store(settings: &Settings) -> Result<Engine, Fail> {
+    let location = settings.location()?;
     let mut mint = identities();
-    let e = match crate::door::open_store(
-        &settings,
+    let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| test_cold_chain(prev, key, value);
+    crate::door::open_store(
+        settings,
         usize::MAX,
         &location,
         &mut crate::migrate::Env {
@@ -2014,12 +2052,53 @@ fn a_group_or_world_accessible_155_file_is_refused_before_the_data_step_writes()
             chain: &mut chain,
         },
         &crate::migrate_tests::quick(),
-    ) {
-        Ok(e) => e,
-        Err(fail) => panic!("a 0600 1.5.5 file migrates and opens: {fail:?}"),
-    };
-    assert!(!e.memory);
-    drop(e);
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_group_or_world_accessible_155_file_is_made_private_and_converted() {
+    for mode in [0o644, 0o640, 0o604, 0o660] {
+        let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
+        oss_promises::chmod(&path, mode);
+        let e = open_store(&settings_at(&path))
+            .unwrap_or_else(|fail| panic!("a 1.5.5 file of mode {mode:o} opens: {fail:?}"));
+        assert_eq!(oss_promises::mode_of(&path), 0o600, "mode {mode:o}");
+        assert!(!e.memory);
+        drop(e);
+        assert!(!crate::migrate_tests::import(&path).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_foreign_file_is_refused_as_unknown_and_keeps_its_mode() {
+    let scratch = Scratch::new("foreign-mode");
+    let path = scratch.0.join("native.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated(x)")
+        .unwrap();
+    oss_promises::chmod(&path, 0o644);
+    let before = std::fs::read(&path).unwrap();
+    let fail = open_store(&scratch.settings()).err().expect("refused");
+    assert_eq!(fail.code(), refused::R_VERSION, "{}", fail.text());
+    assert!(fail.text().starts_with("UNKNOWN"), "{}", fail.text());
+    assert_eq!(oss_promises::mode_of(&path), 0o644, "not this store's file");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+}
+
+#[test]
+fn a_file_backed_store_asks_the_drive_for_a_full_flush() {
+    let scratch = Scratch::new("full-flush");
+    let e = Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect("creates");
+    for pragma in ["fullfsync", "checkpoint_fullfsync"] {
+        let on: i64 = e
+            .connection()
+            .query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1, "{pragma}");
+    }
 }
 
 #[test]
@@ -2074,7 +2153,7 @@ fn nonzero_empty_catalog_fresh_init_and_corrupt_meta_invariants() {
     assert_eq!(get(&e, b"fresh"), Some(b"1".to_vec()));
     drop(e);
 
-    let cases: [(&str, &str); 6] = [
+    let cases: [(&str, &str); 9] = [
         (
             "zero-id",
             "UPDATE meta SET value = zeroblob(16) WHERE key = 'dataset'",
@@ -2092,6 +2171,19 @@ fn nonzero_empty_catalog_fresh_init_and_corrupt_meta_invariants() {
         (
             "physical-format-zero",
             "UPDATE meta SET value = x'00000000' WHERE key = 'physical_format'",
+        ),
+        (
+            "dropped-barrier-trigger",
+            "DROP TRIGGER \"__busbar_freeze_delete_store_revision\"",
+        ),
+        (
+            "recreated-table",
+            "DROP TABLE slots; CREATE TABLE slots(writer BLOB, slot INTEGER, seq INTEGER, fp BLOB, \
+             verdict INTEGER, observed INTEGER, PRIMARY KEY(writer, slot))",
+        ),
+        (
+            "extra-trigger",
+            "CREATE TRIGGER extra AFTER INSERT ON records BEGIN SELECT 1; END",
         ),
     ];
     for (label, sql) in cases {

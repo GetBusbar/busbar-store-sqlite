@@ -233,7 +233,7 @@ fn open_as_155(path: &Path) -> rusqlite::Result<()> {
     let old = Connection::open(path)?;
     old.execute_batch("BEGIN IMMEDIATE")?;
     let ran = old
-        .execute_batch(include_str!("../../tests/fixtures/released-1.0.6.sql"))
+        .execute_batch(include_str!("../physical_format/released-1.0.6.sql"))
         .and_then(|()| {
             old.execute(
                 "INSERT INTO store_revision(id,revision) VALUES(0,0) ON CONFLICT(id) DO NOTHING",
@@ -627,7 +627,7 @@ fn stores_older_than_155_are_refused_with_text_e_or_k() {
     for (version, ddl, text) in [
         (
             5,
-            include_str!("../../tests/fixtures/released-1.0.6.sql"),
+            include_str!("../physical_format/released-1.0.6.sql"),
             "start 1.5.5 once on this file",
         ),
         (
@@ -1012,4 +1012,103 @@ fn migration_commit_busy_error_never_maps_to_live_writer_or_nothing_written() {
     assert!(!err.starts_with("LIVE_WRITER"), "{err}");
     assert!(err.contains("outcome is unknown"), "{err}");
     assert!(!err.contains("nothing was written"), "{err}");
+}
+
+#[test]
+fn a_failed_wal_restore_keeps_the_error_that_stopped_the_migration() {
+    use busbar_plugin_sdk::fail::failed;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let path = scratch(RECOVERABLE);
+    let mode: String = Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let deny_wal = |c: &mut Connection| {
+        c.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value: Some(_),
+            } if pragma_name.eq_ignore_ascii_case("journal_mode") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    };
+    let hooks = Hooks {
+        on_conn: &deny_wal,
+        skip: &|tag, index| tag == table::CREDENTIAL && index == 0,
+        ..quick()
+    };
+    let refusal = go(path_text(&path), &mut admit, &hooks).unwrap_err();
+    assert!(refusal.starts_with("VERIFY:"), "{refusal}");
+    assert!(refusal.contains("WAL mode"), "{refusal}");
+    assert_eq!(crate::door::fail_of(refusal).code(), failed::F_INTERNAL);
+}
+
+#[test]
+fn the_migration_connection_asks_the_drive_for_a_full_flush() {
+    let path = scratch(RECOVERABLE);
+    let checked = std::cell::Cell::new(false);
+    let hooks = Hooks {
+        on_conn: &|c| {
+            for pragma in ["fullfsync", "checkpoint_fullfsync"] {
+                let on: i64 = c
+                    .query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(on, 1, "{pragma}");
+            }
+            checked.set(true);
+        },
+        ..quick()
+    };
+    assert_eq!(go(path_text(&path), &mut admit, &hooks), Ok(Arm::Migrated));
+    assert!(checked.get());
+}
+
+#[test]
+fn the_summary_digest_chains_every_import_row_from_32_zero_bytes() {
+    // The n-th link answers n, so each link's `prev` shows which one it was given.
+    let answer = |n: usize| {
+        let mut out = [0u8; 32];
+        out[..8].copy_from_slice(&u64::try_from(n).unwrap().to_le_bytes());
+        out
+    };
+    let path = scratch(RECOVERABLE);
+    let links = RefCell::new(Vec::new());
+    let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| {
+        let mut links = links.borrow_mut();
+        links.push((*prev, (key.to_vec(), value.to_vec())));
+        Ok(answer(links.len()))
+    };
+    let mut n = 0u8;
+    let mut mint = || {
+        n += 1;
+        Ok([n; 16])
+    };
+    let arm = run(
+        path_text(&path),
+        &mut Env {
+            gate: &mut admit,
+            mint: &mut mint,
+            chain: &mut chain,
+        },
+        &quick(),
+    );
+    assert_eq!(arm, Ok(Arm::Migrated));
+
+    let (prevs, mut hashed): (Vec<_>, Vec<_>) = links.into_inner().into_iter().unzip();
+    let expected: Vec<[u8; 32]> = (0..prevs.len()).map(answer).collect();
+    assert_eq!(prevs, expected, "each link takes the value before it");
+
+    let (summaries, imported): (Vec<_>, Vec<_>) = import(&path)
+        .into_iter()
+        .partition(|(key, _)| key.as_slice() == [table::SUMMARY]);
+    hashed.sort();
+    assert_eq!(
+        hashed, imported,
+        "every IMPORT row is hashed once, as stored"
+    );
+    let cells = cells::decode(&summaries[0].1).unwrap();
+    assert_eq!(cells[SUMMARY_CELLS - 1], Cell::Blob(&answer(prevs.len())));
 }

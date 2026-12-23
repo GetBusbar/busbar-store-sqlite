@@ -17,8 +17,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::schema::{
-    quoted, CATALOGUE_BYTES, CATALOGUE_MAX_OBJECTS, PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL,
-    RECEIPT_ERA_VERSION, SLOT_ERA_VERSION,
+    quoted, CATALOGUE_BYTES, CATALOGUE_LIMIT, CATALOGUE_MAX_OBJECTS, FULL_FSYNC, PHYSICAL_VERSION,
+    RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION, SLOT_ERA_VERSION,
 };
 
 /// One step of the SUMMARY digest chain: the chain value, then a row's key and value, to the next value.
@@ -48,7 +48,8 @@ pub(crate) enum Arm {
     Migrated,
 }
 
-/// Where a test stops, slows or bends the data step; production runs [`Hooks::for_open`]. `busy` is
+/// Where a test stops, slows or bends the data step; production runs [`Hooks::for_open`] with the host's log as
+/// `warn`, which is told of each file mode the step changes. `busy` is
 /// every connection's busy timeout, `tries` and `pause` how often a peer re-detects and probes
 /// before LIVE_WRITER, `before_probe` runs between detect and the probe, `fail(step)` stops at a
 /// boundary of [`STEPS`], `after_convert` runs once the R0 rows are written, and `skip(tag, i)`
@@ -57,6 +58,7 @@ pub(crate) struct Hooks<'a> {
     pub(crate) busy: Duration,
     pub(crate) tries: u32,
     pub(crate) pause: Duration,
+    pub(crate) warn: &'a dyn Fn(&str),
     pub(crate) before_probe: &'a dyn Fn(&Path),
     pub(crate) fail: &'a dyn Fn(&str) -> bool,
     pub(crate) after_convert: &'a dyn Fn(&Connection),
@@ -74,6 +76,7 @@ impl Hooks<'static> {
             busy: Duration::from_millis(busy_timeout_ms),
             tries: if busy_timeout_ms == 0 { 1 } else { 10 },
             pause: Duration::from_secs(1),
+            warn: &|_: &str| {},
             before_probe: &|_: &Path| {},
             fail: &|_: &str| false,
             after_convert: &|_: &Connection| {},
@@ -126,10 +129,10 @@ fn schema_tables(reference: &Connection) -> Result<Vec<String>, String> {
         .map_err(store)
 }
 
-/// The released v1.0.6 schema, in memory.
+/// The released v1.0.6 schema, in memory: the 1.5.5 on-disk format, which never changes again.
 fn reference() -> Result<Connection, String> {
     let m = Connection::open_in_memory().map_err(store)?;
-    m.execute_batch(include_str!("../tests/fixtures/released-1.0.6.sql"))
+    m.execute_batch(include_str!("physical_format/released-1.0.6.sql"))
         .map_err(store)?;
     Ok(m)
 }
@@ -210,7 +213,10 @@ pub(crate) fn run_location(
         // Only a missing or empty file is fresh: a file whose metadata cannot be read is not evidence of one.
         match std::fs::metadata(file) {
             Ok(m) if m.len() > 0 => {}
-            Ok(_) => return Ok(Arm::Fresh),
+            Ok(_) => {
+                make_private(file, hooks)?;
+                return Ok(Arm::Fresh);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arm::Fresh),
             Err(e) => {
                 return Err(format!(
@@ -221,12 +227,16 @@ pub(crate) fn run_location(
         // Detect and the count run inside one read transaction, closed before the probe.
         let found = inspect_file(file, hooks);
         let done = match found {
-            Ok(Ok(arm)) => return Ok(arm),
+            Ok(Ok(arm)) => {
+                make_private(file, hooks)?;
+                return Ok(arm);
+            }
             Ok(Err(n0)) => {
                 if n0 > 0 && n0 != admitted {
                     (env.gate)(n0)?;
                     admitted = n0;
                 }
+                make_private(file, hooks)?;
                 (hooks.before_probe)(file);
                 step(hooks, "probe")?;
                 probe(file, env, admitted, hooks)
@@ -238,6 +248,47 @@ pub(crate) fn run_location(
             done => return done,
         }
     }
+}
+
+/// Makes this store's file, and the SQLite sidecars that hold its pages, private to their owner. Busbar 1.5.5 created
+/// the file under the process umask (usually 0644), and a Kubernetes `fsGroup` widens it at each mount. It runs once
+/// the file is known to be this store's or empty, so a foreign file keeps its mode. By path, never through a handle:
+/// closing any descriptor of the file would drop the POSIX locks this process holds on it.
+#[cfg(unix)]
+fn make_private(file: &Path, hooks: &Hooks<'_>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = file.as_os_str().to_owned();
+        path.push(suffix);
+        let path = Path::new(&path);
+        let private = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o077 != 0 => {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            }
+            Ok(_) => continue,
+            Err(e) => Err(e),
+        };
+        match private {
+            Ok(()) => (hooks.warn)(&format!(
+                "Set the mode of `{}` to 0600: it was group- or world-accessible.",
+                path.display()
+            )),
+            // A sidecar exists only while SQLite needs it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "CONFIG: `{}` must not be group- or world-accessible, and its mode could not be set to 0600 ({e})",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_private(_file: &Path, _hooks: &Hooks<'_>) -> Result<(), String> {
+    Ok(())
 }
 
 fn step(hooks: &Hooks<'_>, at: &str) -> Result<(), String> {
@@ -275,6 +326,7 @@ fn open(file: &Path, flags: OpenFlags, busy: Duration) -> Result<Connection, Str
     let c = Connection::open_with_flags(file, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX);
     let c = c.map_err(store)?;
     c.busy_timeout(busy).map_err(store)?;
+    c.execute_batch(FULL_FSYNC).map_err(store)?;
     Ok(c)
 }
 
@@ -338,10 +390,10 @@ fn inspect_tx(c: &mut Connection) -> Result<Result<Arm, u64>, InspectError> {
 fn schema_names(c: &Connection) -> Result<Vec<(String, bool)>, InspectError> {
     let mut st = c
         .prepare(
-            "SELECT name,type='table' FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 257",
+            "SELECT name,type='table' FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT ?1",
         )
         .map_err(inspect_sql)?;
-    let mut rows = st.query([]).map_err(inspect_sql)?;
+    let mut rows = st.query([CATALOGUE_LIMIT]).map_err(inspect_sql)?;
     let mut names = Vec::new();
     let mut used = 0usize;
     while let Some(row) = rows.next().map_err(inspect_sql)? {
@@ -446,9 +498,9 @@ fn detect_raw(c: &Connection) -> Result<Option<Arm>, InspectError> {
 /// canonical SQL, then the rows of its catalog pragmas.
 fn structure(c: &Connection) -> Result<Vec<(String, String)>, InspectError> {
     let mut st = c
-        .prepare("SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT GLOB 'sqlite_stat[0-9]*' ORDER BY type,name LIMIT 257")
+        .prepare("SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT GLOB 'sqlite_stat[0-9]*' ORDER BY type,name LIMIT ?1")
         .map_err(inspect_sql)?;
-    let mut rows = st.query([]).map_err(inspect_sql)?;
+    let mut rows = st.query([CATALOGUE_LIMIT]).map_err(inspect_sql)?;
     let mut objects = Vec::new();
     let mut used = 0usize;
     while let Some(row) = rows.next().map_err(inspect_sql)? {
@@ -582,9 +634,14 @@ fn probe(file: &Path, env: &mut Env<'_>, admitted: u64, hooks: &Hooks<'_>) -> Re
     if was_wal && result != Ok(Arm::Migrated) {
         let restored = c.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0));
         if !matches!(&restored, Ok(mode) if mode.eq_ignore_ascii_case("wal")) {
-            return Err(format!(
-                "STORE: failed to restore SQLite WAL mode ({restored:?}); file state is unknown — inspect the file before retrying"
-            ));
+            let failed = format!(
+                "failed to restore SQLite WAL mode ({restored:?}); file state is unknown — inspect the file before retrying"
+            );
+            // The leading word of what stopped the step decides the answer class, so it stays in front.
+            return Err(match result {
+                Err(cause) => format!("{cause}; then {failed}"),
+                Ok(_) => format!("STORE: {failed}"),
+            });
         }
     }
     result

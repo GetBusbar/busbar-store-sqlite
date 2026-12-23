@@ -61,6 +61,9 @@ const STATEMENTS: usize = 32;
 
 const BOUND: usize = 64;
 
+// What a scan page keeps between scans; a larger page is given back, or one 16 MiB page would stay for good.
+const PAGE_KEPT: usize = 1 << 20;
+
 pub(crate) struct Conn {
     sqlite: Connection,
     scratch: Scratch,
@@ -94,6 +97,7 @@ impl Drop for Reused<'_> {
     fn drop(&mut self) {
         let s = &mut *self.0;
         s.page.clear();
+        s.page.shrink_when_empty(PAGE_KEPT);
         s.rows.clear();
         if s.rows.capacity() > 4096 {
             s.rows.shrink_to(4096);
@@ -221,10 +225,12 @@ fn unread(e: schema::Error) -> Fail {
         schema::Error::Unavailable(text) => Fail::failed_because(failed::F_UNAVAILABLE, text),
         schema::Error::Corrupt => corrupt(),
         schema::Error::Bounds => limit(),
-        schema::Error::Unsupported | schema::Error::Changed => Fail::failed_because(
-            failed::F_UNAVAILABLE,
-            "the SQLite catalogue or meta rows could not be read or written",
-        ),
+        schema::Error::Unsupported | schema::Error::HardLinked | schema::Error::Changed => {
+            Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the SQLite catalogue or meta rows could not be read or written",
+            )
+        }
     }
 }
 
@@ -464,6 +470,7 @@ pub(crate) struct Engine {
     pub(crate) memory: bool,
 }
 
+// `migrate::make_private` has made an existing file private by now; one that is loose here appeared or changed since.
 #[cfg(unix)]
 fn check_private_mode(path: &std::path::Path, must_exist: bool) -> Result<(), Fail> {
     use std::os::unix::fs::PermissionsExt;
@@ -478,17 +485,6 @@ fn check_private_mode(path: &std::path::Path, must_exist: bool) -> Result<(), Fa
             "CONFIG: the SQLite governance store file must not be group- or world-accessible (expected mode 0600)",
         ));
     }
-    Ok(())
-}
-
-// Must run before migration so group/world-accessible existing files are refused before any write.
-pub(crate) fn check_existing_private(location: &schema::Location) -> Result<(), Fail> {
-    #[cfg(unix)]
-    if location.path != std::path::Path::new(":memory:") {
-        check_private_mode(&location.path, false)?;
-    }
-    #[cfg(not(unix))]
-    let _ = location;
     Ok(())
 }
 
@@ -539,6 +535,7 @@ impl Engine {
         let mut c = Connection::open_with_flags(name, flags).map_err(db)?;
         c.busy_timeout(std::time::Duration::from_millis(settings.busy_timeout_ms))
             .map_err(db)?;
+        c.execute_batch(schema::FULL_FSYNC).map_err(db)?;
         let tx = c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(db)?;
@@ -848,11 +845,16 @@ impl Engine {
         Ok(())
     }
 
+    // `fp` is the request fingerprint a slot row records: a slotted commit needs one, a self-fenced commit has none.
     pub(crate) fn commit_candidate(
         &self,
         c: &slot::Commit<'_>,
-        fp: [u8; 32],
+        fp: Option<[u8; 32]>,
     ) -> Result<wire::Committed, Fail> {
+        let slotted = match c.head.slot {
+            CommitSlot::Slotted { slot: index, seq } => Some((index, seq, fp.ok_or_else(corrupt)?)),
+            CommitSlot::SelfFenced => None,
+        };
         // BEGIN IMMEDIATE locks the entire database; only mutated namespaces need generation advances.
         let mutated_namespaces = slot::try_prelude_order(
             c.mutations
@@ -879,7 +881,7 @@ impl Engine {
         };
         let writer = c.head.id.writer;
         // Replay, STALE, and OPID_CONFLICT write nothing; dropping `tx` rolls back the empty transaction.
-        if let CommitSlot::Slotted { slot: index, seq } = c.head.slot {
+        if let Some((index, seq, fp)) = slotted {
             let row = slot_row(&tx, writer, index)?;
             match slot::judge(row.as_ref(), seq, &fp) {
                 Judgement::Fresh => {}
@@ -936,13 +938,9 @@ impl Engine {
                 }
             }
         }
-        let seq = match c.head.slot {
-            CommitSlot::Slotted { seq, .. } => seq,
-            CommitSlot::SelfFenced => 0,
-        };
         if let Some(verdict) = verdict {
             // Slotted no-effect verdicts persist only the slot row; self-fenced commits write nothing.
-            if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
+            if let Some((index, seq, fp)) = slotted {
                 cut.at()?;
                 record(&tx, writer, index, seq, &fp, verdict, now)?;
                 cut.at()?;
@@ -961,7 +959,7 @@ impl Engine {
                 .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
             advances.push(next);
         }
-        if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
+        if let Some((index, seq, fp)) = slotted {
             cut.at()?;
             record(&tx, writer, index, seq, &fp, Verdict::Applied, now)?;
         }

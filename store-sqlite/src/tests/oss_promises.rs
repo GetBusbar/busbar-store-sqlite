@@ -20,7 +20,13 @@ fn settings_for(db_path: &str) -> Settings {
 }
 
 #[cfg(unix)]
-fn mode_of(path: &std::path::Path) -> u32 {
+pub(super) fn chmod(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+pub(super) fn mode_of(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .expect("the store file exists")
@@ -61,30 +67,42 @@ fn a_new_store_file_is_created_0600_as_a_plain_path_and_through_a_file_uri() {
 
 #[cfg(unix)]
 #[test]
-fn a_preexisting_group_or_world_accessible_store_file_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn a_preexisting_group_or_world_accessible_store_file_is_made_private_with_its_sidecars() {
     let scratch = Scratch::new("oss-permissive");
     let path = scratch.0.join("native.db");
-    std::fs::write(&path, b"").unwrap();
+    let sidecars = ["native.db-wal", "native.db-shm"].map(|name| scratch.0.join(name));
     for mode in [0o644, 0o640, 0o604, 0o660] {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
-            .err()
-            .unwrap_or_else(|| panic!("mode {mode:o} must be refused"));
-        assert_eq!(fail.code(), refused::R_CONFIG, "mode {mode:o}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"", "nothing written");
+        std::fs::write(&path, b"").unwrap();
+        chmod(&path, mode);
+        let e = open_store(&scratch.settings())
+            .unwrap_or_else(|fail| panic!("an empty file of mode {mode:o} opens: {fail:?}"));
+        assert_eq!(mode_of(&path), 0o600, "mode {mode:o}");
+        assert_eq!(
+            code(&e, &candidate(1, 1, vec![put(b"k", b"v")])),
+            wire::COMMIT_APPLIED
+        );
 
+        // Another connection keeps the WAL files, which hold record bytes too, on disk across the reopen.
+        let held = rusqlite::Connection::open(&path).unwrap();
+        held.query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        drop(e);
+        for file in sidecars.iter().chain([&path]) {
+            chmod(file, mode);
+        }
         let rw_uri = format!("file:{}?mode=rw", uri_path(&path));
-        let rw_fail = Engine::open(&settings_for(&rw_uri), usize::MAX, &mut identities())
-            .err()
-            .unwrap_or_else(|| panic!("mode=rw on {mode:o} must be refused"));
-        assert_eq!(rw_fail.code(), refused::R_CONFIG, "mode=rw {mode:o}");
+        let e = open_store(&settings_for(&rw_uri))
+            .unwrap_or_else(|fail| panic!("a store file of mode {mode:o} opens: {fail:?}"));
+        for file in sidecars.iter().chain([&path]) {
+            assert_eq!(mode_of(file), 0o600, "{} from {mode:o}", file.display());
+        }
+        assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+        drop(e);
+        drop(held);
+        for file in sidecars.iter().chain([&path]) {
+            let _ = std::fs::remove_file(file);
+        }
     }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let engine = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
-        .expect("0600 pre-existing file opens");
-    assert!(!engine.memory);
 }
 
 #[test]
@@ -125,11 +143,6 @@ fn memory_spellings_are_in_process_and_non_durable_and_info_still_declares_dur_l
     assert!(
         !std::path::Path::new("busbar-oss-memory").exists(),
         "mode=memory names no file on disk"
-    );
-    let door = include_str!("../door.rs");
-    assert!(door.contains("if engine.memory {"));
-    assert!(
-        door.contains("SQLite store is in memory: all data will be lost when this process stops")
     );
 }
 
