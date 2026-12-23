@@ -43,7 +43,7 @@ store:
 
 | Setting | Required | Default | Notes |
 |---|---|---|---|
-| `db_path` | no | `busbar-governance.db` | Path to the SQLite database file, or a `file:` URI that names one. A new database is created with mode `0600`, as with a plain path. For writable runtime access, only `mode=rw`, `mode=rwc`, `mode=memory` and `cache=private` are accepted. Locking/VFS overrides and shared-cache aliases are refused. A `mode=rw` URI whose file is missing causes an open error. `mode=ro` is refused. `:memory:` (or a `file:` URI with `mode=memory`) opens an in-process, non-durable database, and the plugin logs a WARN when it opens one. Everything in that database is lost on restart, including `op_id` dedupe receipts and redeemed single-use tokens. The ABI info response still declares the static `DUR_LOCAL` value and does not report memory stores as ephemeral. |
+| `db_path` | no | `busbar-governance.db` | Path to the SQLite database file, or a `file:` URI that names one. A new database is created with mode `0600`, as with a plain path. An existing database file that is group- or world-accessible is set to `0600` when it opens, with its `-wal`, `-shm` and `-journal` files, and the plugin logs a WARN for each. If the mode cannot be changed (another user owns the file), the open is refused. A database file with more than one hard link (for example after `cp -l` or `rsync --link-dest`) is refused: remove the other links, or name a copy. For writable runtime access, only `mode=rw`, `mode=rwc`, `mode=memory` and `cache=private` are accepted. Locking/VFS overrides and shared-cache aliases are refused. A `mode=rw` URI whose file is missing causes an open error. `mode=ro` is refused. `:memory:` (or a `file:` URI with `mode=memory`) opens an in-process, non-durable database, and the plugin logs a WARN when it opens one. Everything in that database is lost on restart, including `op_id` dedupe receipts and redeemed single-use tokens. The ABI info response still declares the static `DUR_LOCAL` value and does not report memory stores as ephemeral. |
 | `busy_timeout_ms` | no | `5000` | SQLite's `busy_timeout`, in milliseconds. `0` is accepted and means never retry: any contention fails immediately. An unsigned whole-number token above `25000` is clamped to `25000` with a WARN, which keeps it under core's 30 s store call budget. Any other non-null value (negatives, `-0`, fractions, strings) is dropped with a WARN, and the default is used. |
 | `input_budget_bytes` | no | host admission only | The maximum number of input bytes that one store entry accepts. It must be a positive integer that fits the platform's `usize` and is at least the store's `max_out` (`16777216`, 16 MiB). `null`, zero and invalid types are refused. |
 
@@ -78,12 +78,16 @@ The store converts itself when it opens, and there is no separate migrate step.
 |---|---|
 | Current 1.6.0 file | Opened. Nothing is written. |
 | Busbar 1.5.5 file | Converted in place in one exclusive transaction, after the host's recoverable-credential gate admits it. Details follow this table. |
+| Busbar 1.5.0-1.5.4 file (schema v5) | Refused (`UNSUPPORTED`). Start Busbar 1.5.5 once on the file, stop it, then start 1.6.0. |
+| File from before Busbar 1.5.0 (schema v1-v4) | Refused (`UNSUPPORTED`). **Back up the file before you start 1.5.5 on it: 1.5.5 deletes these tables when it opens the file**, and 1.6.0 cannot read them. Export what you need with your own tools, then start 1.5.5 on it, or start 1.6.0 on a new store. |
 | File written by a newer build | Refused (`NEWER`). |
 | Pre-release 1.6 file (physical format `1` or `2`) | Refused, with the receipt-era explanation. |
 | Any other SQLite file | Refused as unknown. |
 | File held by a live 1.5.5 process | Refused (`LIVE_WRITER`). |
 
-Nothing is written in any refusal.
+Nothing is written to the database in any refusal.
+
+**File mode.** Busbar 1.5.5 created its database with the process umask, usually as mode `0644`. The store holds credentials, so `open` sets a file it recognizes (current, 1.5.5 or empty) to `0600` and logs a WARN. No manual `chmod` is needed. This also covers a Kubernetes `fsGroup`, which widens the mode at each mount. A file the store does not recognize keeps its mode.
 
 During a 1.5.5 conversion:
 

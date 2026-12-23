@@ -19,18 +19,27 @@ CREATE TABLE records(namespace BLOB NOT NULL CHECK(typeof(namespace)='blob' AND 
 CREATE TABLE slots(writer BLOB, slot INTEGER, seq INTEGER, fp BLOB, verdict INTEGER, observed INTEGER, PRIMARY KEY(writer, slot)) WITHOUT ROWID;";
 
 // Legacy `store_revision` table paired with abort triggers to block 1.5.5 binaries from opening native files.
-const REVISION_BARRIER: &str = include_str!("../tests/fixtures/store_revision.sql");
+// `physical_format/` is on-disk format, like `DDL`: every existing file is compared with these exact bytes, so an edit
+// there (even of whitespace) makes this build refuse the files it wrote before.
+const REVISION_BARRIER: &str = include_str!("physical_format/store_revision.sql");
 
 pub(crate) const IDENTITY_KEYS: [&str; 3] = ["dataset", "atomic_domain", "clock_authority"];
 const BARRIER_VERBS: [&str; 3] = ["INSERT", "UPDATE", "DELETE"];
 
 pub(crate) const CATALOGUE_BYTES: usize = 1024 * 1024;
 pub(crate) const CATALOGUE_MAX_OBJECTS: usize = 256;
+/// The `LIMIT` of every catalogue query: one row past the bound, so an oversized catalogue is seen and refused.
+pub(crate) const CATALOGUE_LIMIT: i64 = CATALOGUE_MAX_OBJECTS as i64 + 1;
+
+/// SQLite syncs with `F_FULLFSYNC` on macOS only when asked; plain `fsync` there leaves commits in the drive cache.
+/// No other platform has the call, and the pragmas change nothing there.
+pub(crate) const FULL_FSYNC: &str = "PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Error {
     Busy(String),
     Unsupported,
+    HardLinked,
     Corrupt,
     Bounds,
     Unavailable(String),
@@ -59,9 +68,9 @@ fn catalogue(c: &Connection) -> Result<Vec<Object>, Error> {
     let mut query = sql(c.prepare(
         "SELECT type,name,tbl_name,sql FROM sqlite_schema \
          WHERE NOT (type IN ('table','index') AND (name GLOB 'sqlite_autoindex_*' OR name GLOB 'sqlite_stat[0-9]*' OR name = 'sqlite_sequence')) \
-         ORDER BY type,name LIMIT 257",
+         ORDER BY type,name LIMIT ?1",
     ))?;
-    let mut rows = sql(query.query([]))?;
+    let mut rows = sql(query.query([CATALOGUE_LIMIT]))?;
     let mut out = Vec::new();
     let mut used = 0usize;
     while let Some(row) = sql(rows.next())? {
@@ -306,19 +315,6 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
         return Ok(location);
     }
     let Location { path, create } = location;
-    if let Some(raw) = path.to_str() {
-        if raw.ends_with('/')
-            || raw.ends_with(std::path::MAIN_SEPARATOR)
-            || raw.ends_with("/.")
-            || raw == "."
-            || raw == ".."
-            || raw.ends_with("/..")
-        {
-            return Err(Error::Unsupported);
-        }
-    } else {
-        return Err(Error::Unsupported);
-    }
     let path = if path.exists() {
         let canonical = path
             .canonicalize()
@@ -329,7 +325,7 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
             let meta =
                 std::fs::metadata(&canonical).map_err(|e| Error::Unavailable(e.to_string()))?;
             if meta.is_file() && meta.nlink() > 1 {
-                return Err(Error::Unsupported);
+                return Err(Error::HardLinked);
             }
         }
         canonical
