@@ -34,7 +34,8 @@ struct Crypto;
 impl HostCrypto for Crypto {
     fn crypto(r: &Req<'_>) -> CryptoOut {
         if !DIGESTS.get() {
-            return CryptoOut::status(crypto_status::UNAVAILABLE);
+            // A failed crypto module, which the SDK answers as FAILED.
+            return CryptoOut::status(crypto_status::RNG);
         }
         CryptoOut::written(32, |out| {
             for (i, byte) in r.data.iter().enumerate() {
