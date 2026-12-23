@@ -1953,59 +1953,24 @@ fn end_to_end_migration_cold_chain_and_open_location_handoff() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_group_or_world_accessible_155_file_is_refused_before_the_data_step_writes() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
-    let settings = settle(
-        serde_json::json!({ "db_path": path.as_ref() })
+fn settings_at(path: &std::path::Path) -> Settings {
+    settle(
+        serde_json::json!({ "db_path": path })
             .to_string()
             .as_bytes(),
     )
     .expect("settings")
-    .settings;
-    let location = match settings.location() {
-        Ok(loc) => loc,
-        Err(fail) => panic!("location failed: {fail:?}"),
-    };
-    let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| test_cold_chain(prev, key, value);
+    .settings
+}
 
-    for mode in [0o644, 0o640, 0o604] {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let mut asked = 0;
-        let mut gate = |_: u64| -> Result<(), String> {
-            asked += 1;
-            Ok(())
-        };
-        let mut mint = identities();
-        let fail = crate::door::open_store(
-            &settings,
-            usize::MAX,
-            &location,
-            &mut crate::migrate::Env {
-                gate: &mut gate,
-                mint: &mut mint,
-                chain: &mut chain,
-            },
-            &crate::migrate_tests::quick(),
-        )
-        .err()
-        .unwrap_or_else(|| panic!("mode {mode:o} must be refused"));
-        assert_eq!(fail.code(), refused::R_CONFIG, "mode {mode:o}");
-        assert_eq!(asked, 0, "mode {mode:o}: the gate is never asked");
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            before,
-            "mode {mode:o}: nothing written"
-        );
-    }
-
-    chmod_0600(&path);
+/// Opens through the door's `open_store` (the data step, then the engine), as the plugin does.
+#[cfg(unix)]
+fn open_store(settings: &Settings) -> Result<Engine, Fail> {
+    let location = settings.location()?;
     let mut mint = identities();
-    let e = match crate::door::open_store(
-        &settings,
+    let mut chain = |prev: &[u8; 32], key: &[u8], value: &[u8]| test_cold_chain(prev, key, value);
+    crate::door::open_store(
+        settings,
         usize::MAX,
         &location,
         &mut crate::migrate::Env {
@@ -2014,12 +1979,53 @@ fn a_group_or_world_accessible_155_file_is_refused_before_the_data_step_writes()
             chain: &mut chain,
         },
         &crate::migrate_tests::quick(),
-    ) {
-        Ok(e) => e,
-        Err(fail) => panic!("a 0600 1.5.5 file migrates and opens: {fail:?}"),
-    };
-    assert!(!e.memory);
-    drop(e);
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_group_or_world_accessible_155_file_is_made_private_and_converted() {
+    for mode in [0o644, 0o640, 0o604, 0o660] {
+        let path = crate::migrate_tests::scratch(crate::migrate_tests::RECOVERABLE);
+        oss_promises::chmod(&path, mode);
+        let e = open_store(&settings_at(&path))
+            .unwrap_or_else(|fail| panic!("a 1.5.5 file of mode {mode:o} opens: {fail:?}"));
+        assert_eq!(oss_promises::mode_of(&path), 0o600, "mode {mode:o}");
+        assert!(!e.memory);
+        drop(e);
+        assert!(!crate::migrate_tests::import(&path).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_foreign_file_is_refused_as_unknown_and_keeps_its_mode() {
+    let scratch = Scratch::new("foreign-mode");
+    let path = scratch.0.join("native.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated(x)")
+        .unwrap();
+    oss_promises::chmod(&path, 0o644);
+    let before = std::fs::read(&path).unwrap();
+    let fail = open_store(&scratch.settings()).err().expect("refused");
+    assert_eq!(fail.code(), refused::R_VERSION, "{}", fail.text());
+    assert!(fail.text().starts_with("UNKNOWN"), "{}", fail.text());
+    assert_eq!(oss_promises::mode_of(&path), 0o644, "not this store's file");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+}
+
+#[test]
+fn a_file_backed_store_asks_the_drive_for_a_full_flush() {
+    let scratch = Scratch::new("full-flush");
+    let e = Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect("creates");
+    for pragma in ["fullfsync", "checkpoint_fullfsync"] {
+        let on: i64 = e
+            .connection()
+            .query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1, "{pragma}");
+    }
 }
 
 #[test]

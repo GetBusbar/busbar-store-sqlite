@@ -43,6 +43,8 @@ fn busy_timeout_follows_the_typed_reading_and_clamps_at_the_store_maximum() {
         ("25001", Some("25000")),
         ("2147483648", Some("25000")),
         ("18446744073709551615", Some("25000")),
+        ("18446744073709551616", Some("25000")),
+        ("100000000000000000000000000000", Some("25000")),
         ("-1", None),
         ("-0", None),
         ("5000.0", None),
@@ -487,15 +489,19 @@ fn configured_path_refuses_hard_linked_database_file() {
     std::fs::write(&primary, b"").unwrap();
     std::fs::hard_link(&primary, &alias).unwrap();
 
-    assert_eq!(
-        crate::schema::configured_path(&primary).err(),
-        Some(crate::schema::Error::Unsupported),
-        "primary path with hard-link alias must be refused"
-    );
-    assert_eq!(
-        crate::schema::configured_path(&alias).err(),
-        Some(crate::schema::Error::Unsupported),
-        "hard-link alias must be refused"
-    );
+    for path in [&primary, &alias] {
+        let bag = serde_json::json!({ "db_path": path }).to_string();
+        let settings = settle(bag.as_bytes()).expect("the bag settles").settings;
+        let fail = settings
+            .location()
+            .err()
+            .expect("a hard-linked file is refused");
+        assert_eq!(fail.code(), busbar_plugin_sdk::fail::refused::R_CONFIG);
+        assert!(
+            fail.text().contains("more than one hard link"),
+            "the refusal names its reason: {}",
+            fail.text()
+        );
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

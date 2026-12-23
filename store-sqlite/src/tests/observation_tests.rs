@@ -77,3 +77,49 @@ fn the_time_guard_bounds_are_inclusive_below_and_exclusive_above() {
         "an unknown flag is malformed"
     );
 }
+
+#[test]
+fn a_large_scan_page_is_not_kept_for_the_life_of_the_instance() {
+    use busbar_plugin_sdk::records::{Reply, Writer};
+    use busbar_plugin_sdk::store as wire;
+    use busbar_plugin_sdk::typed::store::{Rows, Scan};
+
+    const NS: [u8; 16] = [9; 16];
+    let settings = crate::settings::settle(br#"{"db_path":":memory:"}"#)
+        .expect("settings")
+        .settings;
+    let e = Engine::open(&settings, usize::MAX, &mut || Ok([7; 16])).expect("opens");
+    e.connection()
+        .execute(
+            "INSERT INTO records VALUES(?1,?2,?3)",
+            rusqlite::params![NS.as_slice(), b"k".as_slice(), vec![1u8; 4 << 20]],
+        )
+        .unwrap();
+    let mut request = Reply::new();
+    request
+        .put_pod(
+            wire::tag::SCAN_HEAD,
+            &wire::ScanHead {
+                dataset: [7; 16],
+                namespace: NS,
+                flags: 0,
+                max_rows: 1,
+                generation: 0,
+                max_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+    request.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+    let scan = Scan::parse(request.as_bytes()).expect("a scan");
+    let mut rows = Rows::new();
+    e.scan_rows(&scan, &mut rows).expect("scans");
+    assert!(rows.bytes().len() > 4 << 20, "the page held the large row");
+
+    let held = e.connection();
+    assert!(held.scratch.page.is_empty());
+    let kept = held.scratch.page.capacity();
+    assert!(
+        kept <= 1 << 20,
+        "{kept} bytes stay allocated after the scan"
+    );
+}

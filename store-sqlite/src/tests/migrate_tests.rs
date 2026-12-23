@@ -1013,3 +1013,55 @@ fn migration_commit_busy_error_never_maps_to_live_writer_or_nothing_written() {
     assert!(err.contains("outcome is unknown"), "{err}");
     assert!(!err.contains("nothing was written"), "{err}");
 }
+
+#[test]
+fn a_failed_wal_restore_keeps_the_error_that_stopped_the_migration() {
+    use busbar_plugin_sdk::fail::failed;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let path = scratch(RECOVERABLE);
+    let mode: String = Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let deny_wal = |c: &mut Connection| {
+        c.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value: Some(_),
+            } if pragma_name.eq_ignore_ascii_case("journal_mode") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    };
+    let hooks = Hooks {
+        on_conn: &deny_wal,
+        skip: &|tag, index| tag == table::CREDENTIAL && index == 0,
+        ..quick()
+    };
+    let refusal = go(path_text(&path), &mut admit, &hooks).unwrap_err();
+    assert!(refusal.starts_with("VERIFY:"), "{refusal}");
+    assert!(refusal.contains("WAL mode"), "{refusal}");
+    assert_eq!(crate::door::fail_of(refusal).code(), failed::F_INTERNAL);
+}
+
+#[test]
+fn the_migration_connection_asks_the_drive_for_a_full_flush() {
+    let path = scratch(RECOVERABLE);
+    let checked = std::cell::Cell::new(false);
+    let hooks = Hooks {
+        on_conn: &|c| {
+            for pragma in ["fullfsync", "checkpoint_fullfsync"] {
+                let on: i64 = c
+                    .query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(on, 1, "{pragma}");
+            }
+            checked.set(true);
+        },
+        ..quick()
+    };
+    assert_eq!(go(path_text(&path), &mut admit, &hooks), Ok(Arm::Migrated));
+    assert!(checked.get());
+}
