@@ -35,6 +35,42 @@ pub(crate) const CATALOGUE_LIMIT: i64 = CATALOGUE_MAX_OBJECTS as i64 + 1;
 /// No other platform has the call, and the pragmas change nothing there.
 pub(crate) const FULL_FSYNC: &str = "PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;";
 
+/// Sets the journal mode (`MEMORY` or `WAL`). Switching to `WAL` returns `SQLITE_BUSY`
+/// immediately without invoking SQLite's busy handler when another connection holds a write
+/// transaction, so retry up to `busy_timeout_ms` on busy/locked errors.
+pub(crate) fn set_journal_mode(
+    c: &Connection,
+    memory: bool,
+    busy_timeout_ms: u64,
+) -> Result<String, Error> {
+    if memory {
+        return sql(c.query_row("PRAGMA journal_mode=MEMORY", [], |r| r.get(0)));
+    }
+    let mut waited_ms: u64 = 0;
+    let mut pause_ms: u64 = 10;
+    loop {
+        match c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)) {
+            Ok(mode) => return Ok(mode),
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                let remaining_ms = busy_timeout_ms.saturating_sub(waited_ms);
+                if remaining_ms == 0 {
+                    return Err(Error::Busy(format!("sqlite: {e}")));
+                }
+                let step_ms = pause_ms.min(remaining_ms);
+                std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                waited_ms = waited_ms.saturating_add(step_ms);
+                pause_ms = (pause_ms * 2).min(100);
+            }
+            Err(e) => return sql(Err(e)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Error {
     Busy(String),
@@ -314,7 +350,38 @@ pub(crate) fn configured_path(input: &Path) -> Result<Location, Error> {
     if memory {
         return Ok(location);
     }
-    let Location { path, create } = location;
+    let Location { mut path, create } = location;
+    // Follow dangling symlinks so creating a new database creates the link target rather than failing EEXIST.
+    for _ in 0..40 {
+        if path.exists() {
+            break;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target =
+                    std::fs::read_link(&path).map_err(|e| Error::Unavailable(e.to_string()))?;
+                path = if target.is_absolute() {
+                    target
+                } else {
+                    let base = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    base.join(target)
+                };
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(Error::Unavailable(e.to_string())),
+        }
+    }
+    if !path.exists()
+        && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(Error::Unavailable(
+            "too many levels of symbolic links".to_owned(),
+        ));
+    }
     let path = if path.exists() {
         let canonical = path
             .canonicalize()

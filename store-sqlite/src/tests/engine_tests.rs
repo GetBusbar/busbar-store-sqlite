@@ -540,6 +540,14 @@ fn a_failed_fence_answers_fenced_and_leaves_no_slot_record() {
     let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
     c.slot = 1;
     c.fences = vec![exact(b"root", b"r1")];
+    // Fence failure must take precedence over both a failing time guard and a failing predicate,
+    // and must leave no slot record behind.
+    let mut with_guard_and_pred = candidate(1, 1, vec![put(b"k", b"v")]);
+    with_guard_and_pred.slot = 1;
+    with_guard_and_pred.fences = vec![exact(b"root", b"r1")];
+    with_guard_and_pred.guard = window(&e, 1000, 2000);
+    with_guard_and_pred.predicates = vec![exact(b"missing", b"never")];
+    assert_eq!(code(&e, &with_guard_and_pred), wire::COMMIT_FENCED);
     assert_eq!(code(&e, &c), wire::COMMIT_FENCED);
     assert_eq!(get(&e, b"k"), None);
     assert_eq!(
@@ -1766,6 +1774,8 @@ fn cold_db_maps_toobig_corrupt_and_constraint_codes() {
     use rusqlite::{ffi, Error};
 
     for (code, expected) in [
+        (ffi::SQLITE_BUSY, failed::F_BUSY),
+        (ffi::SQLITE_LOCKED, failed::F_BUSY),
         (ffi::SQLITE_TOOBIG, failed::F_LIMIT),
         (ffi::SQLITE_CORRUPT, failed::F_INTERNAL),
         (ffi::SQLITE_CONSTRAINT, failed::F_INTERNAL),
@@ -2327,6 +2337,60 @@ fn cells_round_trips_malformed_cases_and_u64_max_range_delete() {
     assert_eq!(get(&e, b"pre"), Some(b"0".to_vec()));
     assert_eq!(get(&e, b"pre1"), Some(b"1".to_vec()));
     assert_eq!(scan(&e, b"", None, 10).generation, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn engine_open_refuses_loose_file_mode_with_r_config() {
+    let scratch = Scratch::new("loose-mode");
+    let path = scratch.0.join("native.db");
+    drop(Engine::open(&scratch.settings(), usize::MAX, &mut identities()).expect("creates"));
+    oss_promises::chmod(&path, 0o644);
+    let fail = Engine::open(&scratch.settings(), usize::MAX, &mut identities())
+        .err()
+        .expect("refused");
+    assert_eq!(fail.code(), refused::R_CONFIG, "{}", fail.text());
+    assert!(fail.text().contains("0600"), "{}", fail.text());
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_db_path_creates_target_and_boots() {
+    let scratch = Scratch::new("dangling-symlink");
+    let target = scratch.0.join("target.db");
+    let link = scratch.0.join("link.db");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let e = open_store(&settings_at(&link)).expect("dangling symlink boots");
+    assert!(target.exists(), "target file was created");
+    assert_eq!(oss_promises::mode_of(&target), 0o600);
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"k", b"v")])),
+        wire::COMMIT_APPLIED
+    );
+    assert_eq!(get(&e, b"k"), Some(b"v".to_vec()));
+    drop(e);
+    let reopened = open_store(&settings_at(&link)).expect("reopens through symlink");
+    assert_eq!(get(&reopened, b"k"), Some(b"v".to_vec()));
+}
+
+#[test]
+fn put_that_cannot_fit_a_scan_page_is_refused_as_capacity() {
+    let e = engine();
+    let key = vec![b'k'; 512];
+    let val = vec![b'v'; crate::engine::OUT_MAX - 768];
+    let c = candidate(1, 1, vec![put(&key, &val)]);
+    assert_eq!(code(&e, &c), wire::COMMIT_CAPACITY_REFUSED);
+    assert!(scan(&e, b"", None, 10).rows.is_empty());
+}
+
+#[test]
+fn opened_engine_enables_secure_delete_fast() {
+    let e = engine();
+    let mode: i64 = e
+        .connection()
+        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, 2, "secure_delete=FAST reports 2");
 }
 
 #[path = "rc1_promises.rs"]

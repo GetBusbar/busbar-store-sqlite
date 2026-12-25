@@ -42,7 +42,7 @@ pub(crate) fn fail_of(text: String) -> Fail {
         "LIVE_WRITER" => Fail::refused_because(refused::R_CONFLICT, text),
         "NEWER" | "UNSUPPORTED" | "UNKNOWN" => Fail::refused_because(refused::R_VERSION, text),
         "CONFIG" => Fail::refused_because(refused::R_CONFIG, text),
-        "VERIFY" => Fail::failed_because(failed::F_INTERNAL, text),
+        "VERIFY" | "CORRUPT" => Fail::failed_because(failed::F_INTERNAL, text),
         _ => Fail::failed_because(failed::F_UNAVAILABLE, text),
     }
 }

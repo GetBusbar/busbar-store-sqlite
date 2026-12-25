@@ -102,6 +102,8 @@ const BOOKKEEPING: &str = "store_meta";
 const INSERT_RECORD: &str = "INSERT INTO records VALUES(?1,?2,?3)";
 const LEGACY_VERSION: i64 = 6;
 const MIGRATED_USER_VERSION: i64 = LEGACY_VERSION + 1;
+/// Core's boot import scan uses a 4 MiB page budget (`PAGE_BYTES`); refuse larger rows before migrating.
+const IMPORT_SCAN_MAX_BYTES: usize = 4 << 20;
 
 /// One 1.5.5 table copied as legacy rows: its name, its columns in table order, its primary-key columns.
 struct Legacy {
@@ -269,10 +271,28 @@ fn make_private(file: &Path, hooks: &Hooks<'_>) -> Result<(), String> {
             Err(e) => Err(e),
         };
         match private {
-            Ok(()) => (hooks.warn)(&format!(
-                "Set the mode of `{}` to 0600: it was group- or world-accessible.",
-                path.display()
-            )),
+            Ok(()) => {
+                match std::fs::symlink_metadata(path) {
+                    Ok(after) if after.is_file() && after.permissions().mode() & 0o077 != 0 => {
+                        return Err(format!(
+                            "CONFIG: `{}` must not be group- or world-accessible, and its mode remained {:04o} after chmod 0600",
+                            path.display(),
+                            after.permissions().mode() & 0o7777
+                        ));
+                    }
+                    Ok(_) => (hooks.warn)(&format!(
+                        "Set the mode of `{}` to 0600: it was group- or world-accessible.",
+                        path.display()
+                    )),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "CONFIG: `{}` must not be group- or world-accessible, and its mode could not be verified ({e})",
+                            path.display()
+                        ));
+                    }
+                }
+            }
             // A sidecar exists only while SQLite needs it.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -302,11 +322,52 @@ fn step(hooks: &Hooks<'_>, at: &str) -> Result<(), String> {
 
 /// A SQLite error as the step's refusal: BUSY or LOCKED is another holder of the file.
 fn store(e: rusqlite::Error) -> String {
-    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseCorrupt, DatabaseLocked, NotADatabase};
     match e.sqlite_error_code() {
         Some(DatabaseBusy | DatabaseLocked) => LIVE.to_owned(),
-        _ => format!("STORE: the SQLite 1.5.5 data step failed ({e}); nothing was written"),
+        Some(NotADatabase) => {
+            format!("UNKNOWN: this file is not a valid SQLite database ({e}); nothing was written")
+        }
+        Some(DatabaseCorrupt) => {
+            format!("CORRUPT: the SQLite database file is corrupt ({e}); nothing was written")
+        }
+        _ => format!("STORE: the SQLite store check failed ({e}); nothing was written"),
     }
+}
+
+/// Escapes control characters in untrusted schema identifiers before embedding them in logs/errors.
+fn sanitize_log_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            for esc in c.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn immutable_uri(file: &Path) -> Option<String> {
+    let text = file.to_str()?;
+    let mut out = String::with_capacity(text.len() + 24);
+    out.push_str("file:");
+    if cfg!(windows) && !text.starts_with('/') && !text.starts_with('\\') {
+        out.push_str("///");
+    }
+    for c in text.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            '\\' if cfg!(windows) => out.push('/'),
+            _ => out.push(c),
+        }
+    }
+    out.push_str("?immutable=1");
+    Some(out)
 }
 
 /// A SQLite error on migration `COMMIT`: unlike pre-commit errors, a `COMMIT` error can leave the
@@ -364,8 +425,20 @@ fn inspect_sql(e: rusqlite::Error) -> InspectError {
 fn inspect_file(file: &Path, hooks: &Hooks<'_>) -> Result<Result<Arm, u64>, String> {
     let mut c = open(file, OpenFlags::SQLITE_OPEN_READ_ONLY, hooks.busy)?;
     match inspect_tx(&mut c) {
-        Err(InspectError::ReadonlyRollback(_)) => {
+        Err(InspectError::ReadonlyRollback(orig)) => {
             drop(c);
+            // Confirm ownership via an immutable read-only open before reopening read-write,
+            // so a foreign database's hot rollback journal is never rolled back or deleted.
+            let uri = immutable_uri(file).ok_or_else(|| store(orig))?;
+            let imm = Connection::open_with_flags(
+                &uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(store)?;
+            detect_raw(&imm).map_err(InspectError::into_string)?;
+            drop(imm);
             #[cfg(test)]
             (hooks.on_recovery)();
             let mut rw = open(file, OpenFlags::SQLITE_OPEN_READ_WRITE, hooks.busy)?;
@@ -431,7 +504,23 @@ fn detect_raw(c: &Connection) -> Result<Option<Arm>, InspectError> {
         },
     );
     let unsupported = match marker {
-        Ok(Some(n)) if n == PHYSICAL_VERSION => return Ok(Some(Arm::Current)),
+        Ok(Some(n)) if n == PHYSICAL_VERSION => {
+            const FOREIGN: &str =
+                "UNKNOWN: not a canonical SQLite dataset of this build; nothing was written";
+            match crate::schema::current_schema(c) {
+                Ok(true) => return Ok(Some(Arm::Current)),
+                Ok(false) => return Err(InspectError::Message(FOREIGN.into())),
+                Err(crate::schema::Error::Busy(_)) => {
+                    return Err(InspectError::Message(LIVE.to_owned()))
+                }
+                Err(crate::schema::Error::Unavailable(text)) => {
+                    return Err(InspectError::Message(format!(
+                        "STORE: {text}; nothing was written"
+                    )))
+                }
+                Err(_) => return Err(InspectError::Message(FOREIGN.into())),
+            }
+        }
         Ok(Some(n)) if n > PHYSICAL_VERSION => return Err(InspectError::Message(format!("NEWER: this store was written by a newer busbar (store format {n}, this build reads {PHYSICAL_VERSION}); start that busbar, or restore the backup taken before it"))),
         Ok(Some(n)) if n == RECEIPT_ERA_VERSION || n == SLOT_ERA_VERSION => Some((n, RECEIPT_ERA_REFUSAL)),
         Ok(Some(n)) => Some((n, "from a pre-release busbar 1.6 build")),
@@ -479,7 +568,10 @@ fn detect_raw(c: &Connection) -> Result<Option<Arm>, InspectError> {
             let at = at.unwrap_or(found.len().min(reference.len()));
             match found.get(at).or_else(|| reference.get(at)) {
                 None => Ok(None),
-                Some((name, _)) => Err(InspectError::Message(format!("UNKNOWN: this sqlite store says schema v6, but its structure differs from busbar 1.5.5's at `{name}`; nothing was written"))),
+                Some((name, _)) => Err(InspectError::Message(format!(
+                    "UNKNOWN: this sqlite store says schema v6, but its structure differs from busbar 1.5.5's at `{}`; nothing was written",
+                    sanitize_log_text(name)
+                ))),
             }
         }
         1..=4 if application_id == 0 && (old_keys || keys) => Err(InspectError::Message(format!(
@@ -744,7 +836,7 @@ fn check_cell_budget(tag: u8, current: usize, cell: &Cell<'_>) -> Result<(), Str
         Cell::Blob(b) => b.len(),
         _ => 0,
     };
-    if raw > crate::engine::OUT_MAX || current.saturating_add(raw) > crate::engine::OUT_MAX {
+    if raw > IMPORT_SCAN_MAX_BYTES || current.saturating_add(raw) > IMPORT_SCAN_MAX_BYTES {
         return Err(format!(
             "UNKNOWN: R0 table {tag} row exceeds the scan reply limit; nothing was written"
         ));
@@ -878,7 +970,9 @@ fn write(
     let (mut emitted, mut digest) = ([0u64; TAGS], [0u8; 32]);
     let mut insert = c.prepare(INSERT_RECORD).map_err(store)?;
     convert(c, legacy, skip, &mut |tag, key, value| {
-        if !crate::engine::scan_row_fits(key.len(), value.len()) {
+        if key.len().saturating_add(value.len()) > IMPORT_SCAN_MAX_BYTES
+            || !crate::engine::scan_row_fits(key.len(), value.len())
+        {
             return Err(format!(
                 "UNKNOWN: R0 table {tag} row exceeds the scan reply limit; nothing was written"
             ));

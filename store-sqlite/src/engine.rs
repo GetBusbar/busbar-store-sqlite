@@ -21,7 +21,7 @@ use crate::settings::Settings;
 pub(crate) const OUT_MAX: usize = 16 << 20;
 
 pub(crate) fn scan_row_fits(key_len: usize, value_len: usize) -> bool {
-    if key_len > OUT_MAX || value_len > OUT_MAX || u32::try_from(key_len).is_err() {
+    if key_len > OUT_MAX || value_len > OUT_MAX {
         return false;
     }
     let done = room(std::mem::size_of::<wire::ScanDone>());
@@ -467,6 +467,7 @@ pub(crate) struct Engine {
     authority: [u8; 16],
     budget: usize,
     connection: Mutex<Conn>,
+    reader: Option<Mutex<Conn>>,
     pub(crate) memory: bool,
 }
 
@@ -517,7 +518,10 @@ impl Engine {
                     .mode(0o600)
                     .open(path)
                 {
-                    Ok(file) => drop(file),
+                    Ok(file) => {
+                        drop(file);
+                        check_private_mode(path, true)?;
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         check_private_mode(path, true)?;
                     }
@@ -592,22 +596,14 @@ impl Engine {
                 |r| r.get(0),
             )
             .map_err(db)?;
-        let mode: String = c
-            .query_row(
-                if memory {
-                    "PRAGMA journal_mode=MEMORY"
-                } else {
-                    "PRAGMA journal_mode=WAL"
-                },
-                [],
-                |r| r.get(0),
-            )
-            .map_err(db)?;
+        let mode =
+            schema::set_journal_mode(&c, memory, settings.busy_timeout_ms).map_err(unread)?;
         if !memory {
             c.execute_batch("PRAGMA journal_size_limit = 67108864;")
                 .map_err(db)?;
         }
-        c.execute_batch("PRAGMA synchronous=FULL").map_err(db)?;
+        c.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=FAST;")
+            .map_err(db)?;
         let sync: i64 = c
             .query_row("PRAGMA synchronous", [], |r| r.get(0))
             .map_err(db)?;
@@ -618,6 +614,24 @@ impl Engine {
             ));
         }
         c.set_prepared_statement_cache_capacity(STATEMENTS);
+        let reader = if memory {
+            None
+        } else {
+            let r = Connection::open_with_flags(
+                name,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(db)?;
+            r.busy_timeout(std::time::Duration::from_millis(settings.busy_timeout_ms))
+                .map_err(db)?;
+            r.execute_batch("PRAGMA query_only=ON").map_err(db)?;
+            r.set_prepared_statement_cache_capacity(STATEMENTS);
+            Some(Mutex::new(Conn {
+                sqlite: r,
+                scratch: Scratch::default(),
+            }))
+        };
         Ok(Self {
             dataset: ids[0],
             atomic_domain: ids[1],
@@ -627,6 +641,7 @@ impl Engine {
                 sqlite: c,
                 scratch: Scratch::default(),
             }),
+            reader,
             memory,
         })
     }
@@ -654,6 +669,19 @@ impl Engine {
                 "the SQLite connection is unusable after a panic in an earlier entry",
             )
         })
+    }
+
+    fn read_guard(&self) -> Result<MutexGuard<'_, Conn>, Fail> {
+        self.reader
+            .as_ref()
+            .unwrap_or(&self.connection)
+            .lock()
+            .map_err(|_| {
+                Fail::failed_because(
+                    failed::F_UNAVAILABLE,
+                    "the SQLite connection is unusable after a panic in an earlier entry",
+                )
+            })
     }
 
     pub(crate) fn admit(&self, size: usize) -> Result<(), Fail> {
@@ -689,7 +717,7 @@ impl Engine {
 
     pub(crate) fn clock_rec(&self, dataset: [u8; 16]) -> Result<wire::ClockRec, Fail> {
         self.bind(dataset)?;
-        let c = self.guard()?;
+        let c = self.read_guard()?;
         if !c.is_autocommit() {
             run(&c, "ROLLBACK").map_err(db)?;
         }
@@ -701,7 +729,7 @@ impl Engine {
 
     pub(crate) fn read_values(&self, read: &Read<'_>, out: &mut Values) -> Result<(), Fail> {
         self.bind(read.dataset)?;
-        let mut c = self.guard()?;
+        let mut c = self.read_guard()?;
         let tx = Tx::begin(&mut c.sqlite, DEFERRED).map_err(db)?;
         let now = Self::now(&tx)?;
         let done = |code| wire::ReadDone {
@@ -740,7 +768,7 @@ impl Engine {
                 "a scan needs a nonzero page and, when continued, the generation it started at",
             ));
         }
-        let mut c = self.guard()?;
+        let mut c = self.read_guard()?;
         let Conn { sqlite, scratch } = &mut *c;
         let scratch = Reused(scratch);
         let Scratch { page, rows, .. } = &mut *scratch.0;
@@ -995,6 +1023,7 @@ impl Engine {
 #[derive(Debug)]
 pub(crate) enum CandidateError {
     Native(rusqlite::Error),
+    Capacity,
     Other(Fail),
 }
 
@@ -1023,6 +1052,10 @@ fn finish_candidate_error(
     answer: wire::Committed,
 ) -> Result<wire::Committed, Fail> {
     match error {
+        CandidateError::Capacity => {
+            tx.rollback()?;
+            Ok(answer)
+        }
         CandidateError::Native(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) => {
             tx.rollback()?;
             Ok(answer)
@@ -1039,6 +1072,9 @@ fn apply(
 ) -> Result<(), CandidateError> {
     match m.tag {
         wire::MUTATION_PUT => {
+            if !scan_row_fits(m.key.len(), m.value.len()) {
+                return Err(CandidateError::Capacity);
+            }
             let statement = statements.put()?;
             bind_all(statement, &[&m.namespace.as_slice(), &m.key, &m.value])?;
             // `records` has no triggers or computed columns, so TooBig here is strictly candidate row size.

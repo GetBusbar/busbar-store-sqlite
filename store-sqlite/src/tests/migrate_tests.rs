@@ -1112,3 +1112,145 @@ fn the_summary_digest_chains_every_import_row_from_32_zero_bytes() {
     let cells = cells::decode(&summaries[0].1).unwrap();
     assert_eq!(cells[SUMMARY_CELLS - 1], Cell::Blob(&answer(prevs.len())));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_non_canonical_v3_file_is_refused_as_unknown_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = ScratchDb::new();
+    let settings = crate::settings::settle(
+        serde_json::json!({ "db_path": path.as_ref() })
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("settings")
+    .settings;
+    let mut n = 0u8;
+    let mut mint = || {
+        n += 1;
+        Ok([n; 16])
+    };
+    drop(crate::engine::Engine::open(&settings, usize::MAX, &mut mint).expect("creates"));
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("CREATE INDEX extra_idx ON records(key)")
+            .unwrap();
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut never = |_: u64| -> Result<(), String> { panic!("no gate") };
+    let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
+    assert!(refusal.starts_with("UNKNOWN:"), "{refusal}");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "unrecognized v3 file must keep its mode");
+}
+
+#[test]
+fn a_foreign_file_with_hot_rollback_journal_is_refused_without_touching_journal() {
+    let src = ScratchDb::new();
+    let conn = Connection::open(&src).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE unrelated(x INTEGER); INSERT INTO unrelated VALUES(1);")
+        .unwrap();
+    conn.execute_batch("PRAGMA synchronous = FULL; BEGIN EXCLUSIVE; UPDATE unrelated SET x = 2;")
+        .unwrap();
+    conn.cache_flush().unwrap();
+    let src_journal = PathBuf::from(format!("{}-journal", src.display()));
+    let journal = std::fs::read(&src_journal).expect("hot rollback journal");
+
+    let dst = ScratchDb::new();
+    let dst_journal = PathBuf::from(format!("{}-journal", dst.display()));
+    std::fs::copy(&src, &dst).unwrap();
+    std::fs::write(&dst_journal, &journal).unwrap();
+    drop(conn);
+
+    let db_before = std::fs::read(&dst).unwrap();
+    let recovered = std::cell::Cell::new(false);
+    let hooks = Hooks {
+        on_recovery: &|| recovered.set(true),
+        ..quick()
+    };
+    let mut never = |_: u64| -> Result<(), String> { panic!("no gate") };
+    let refusal = go(path_text(&dst), &mut never, &hooks).unwrap_err();
+    assert!(refusal.starts_with("UNKNOWN:"), "{refusal}");
+    assert!(
+        !recovered.get(),
+        "foreign file must not trigger read-write journal recovery"
+    );
+    assert_eq!(std::fs::read(&dst).unwrap(), db_before);
+    assert_eq!(std::fs::read(&dst_journal).unwrap(), journal);
+}
+
+#[test]
+fn schema_mismatch_escapes_control_characters_in_object_name() {
+    let path = scratch(NO_CREDENTIALS);
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE \"bad\n\x1b[31mname\"(x)")
+            .unwrap();
+    }
+    let mut never = |_: u64| -> Result<(), String> { panic!("no gate") };
+    let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
+    assert!(refusal.starts_with("UNKNOWN:"), "{refusal}");
+    assert!(!refusal.contains('\n'), "{refusal:?}");
+    assert!(!refusal.contains('\x1b'), "{refusal:?}");
+}
+
+#[test]
+fn a_non_sqlite_file_is_refused_as_unknown_not_unavailable() {
+    let path = ScratchDb::new();
+    std::fs::write(&path, [b'x'; 4096]).unwrap();
+    let mut never = |_: u64| -> Result<(), String> { panic!("no gate") };
+    let refusal = go(path_text(&path), &mut never, &quick()).unwrap_err();
+    assert!(refusal.starts_with("UNKNOWN:"), "{refusal}");
+    assert_eq!(
+        crate::door::fail_of(refusal).code(),
+        busbar_plugin_sdk::fail::refused::R_VERSION
+    );
+}
+
+#[test]
+fn reverse_verification_catches_extra_import_rows_after_convert() {
+    let cases: [(&str, Vec<u8>, Vec<u8>, &str); 3] = [
+        (
+            "extra-head",
+            cells::key(table::HEAD, &[Cell::Text("extra_table")]),
+            cells::value(&[Cell::Text("extra_table"), Cell::Int(0), Cell::Int(0)]),
+            "legacy heads",
+        ),
+        (
+            "extra-legacy-row",
+            cells::key(table::ROW, &[Cell::Text("keys"), Cell::Text("__extra_pk")]),
+            cells::value(&[Cell::Text("keys"), Cell::Text("__extra_pk")]),
+            "legacy rows",
+        ),
+        (
+            "extra-credential",
+            cells::key(table::CREDENTIAL, &[Cell::Text("__extra_cred")]),
+            cells::value(&[Cell::Text("__extra_cred")]),
+            "IMPORT holds",
+        ),
+    ];
+    for (label, extra_key, extra_val, needle) in cases {
+        let path = scratch(RECOVERABLE);
+        let before = dump(&path);
+        let inject = |c: &Connection| {
+            c.execute(
+                "INSERT INTO records VALUES(?1,?2,?3)",
+                rusqlite::params![
+                    IMPORT_NS.as_slice(),
+                    extra_key.as_slice(),
+                    extra_val.as_slice()
+                ],
+            )
+            .unwrap();
+        };
+        let hooks = Hooks {
+            after_convert: &inject,
+            ..quick()
+        };
+        let refusal = go(path_text(&path), &mut admit, &hooks).unwrap_err();
+        assert!(refusal.starts_with("VERIFY:"), "{label}: {refusal}");
+        assert!(refusal.contains(needle), "{label}: {refusal}");
+        assert_eq!(dump(&path), before, "{label}: rolled back cleanly");
+    }
+}
